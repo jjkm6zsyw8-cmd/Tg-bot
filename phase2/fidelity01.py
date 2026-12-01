@@ -20,6 +20,7 @@ import pandas as pd
 from .fidelity import scheme_v0, score, sell_value
 from .sim import FEES_SOL, SLOT_S, Path, Trade, simulate
 
+COVER: dict[int, list[tuple[float, float]]] = {}     # когда слушали резервы монеты (тишина = цена не менялась)
 BEFORE_S, AFTER_ENTRY_S, AFTER_EXIT_S, MAX_SPAN_S = 120, 3600, 300, 3 * 3600     # как в scanner/real/exitdata.py
 
 
@@ -32,6 +33,10 @@ def _one(folder: str, stem: str) -> str:
 
 def load(folder: str) -> tuple[pd.DataFrame, dict[int, Path], dict[int, tuple[np.ndarray, np.ndarray]]]:
     pos = pd.read_csv(_one(folder, "positions.csv.gz"), sep=";")
+    cover = pd.read_csv(_one(folder, "cover.csv.gz"), sep=";")
+    COVER.clear()
+    for c in cover.itertuples():
+        COVER.setdefault(int(c.m), []).append((float(c.started), float(c.ended)))
     mints = pd.read_csv(_one(folder, "mints.csv.gz"), sep=";")
     wal = pd.read_csv(_one(folder, "wallets.csv.gz"), sep=";")
     pos = pos.merge(mints[["m", "mint", "created", "created_slot", "dev"]], on="mint", how="left")
@@ -95,6 +100,10 @@ def run(pos: pd.DataFrame, paths: dict[int, Path], clock: dict[int, tuple[np.nda
                   actual_reason=r.exit_reason)
         n_hold = int(np.searchsorted(pp.s, e + (r.closed - r.opened) / SLOT_S, side="right")
                      - np.searchsorted(pp.s, e, side="right"))
+        heard = any(a <= r.opened and b >= r.closed for a, b in COVER.get(int(r.m), []))
+        if n_hold == 0 and not heard:                    # за удержание в пути ни сделки, резервы не слушали
+            rows.append({**base, "covered": False, "why": "нет пути за удержание"})
+            continue
         res = simulate(t, pp, exec_slots=exec_slots, events=events)
         x_s = e + (r.closed - r.opened) / SLOT_S
         px_pnl = sell_value(t, pp.mc_at(x_s, t.entry_mc)) / t.cost_sol - 1
