@@ -61,7 +61,7 @@ def test_data_classes_and_survivorship():
     old = [tr(0, "Z", True, 1.0, 1e6)]                         # первая сделка по MC ~30 000 SOL — начало не видно
     assert M.coin_row("M", old, None)["data_class"] == "no_start"
     dead = M.coin_row("M", [], tok)                            # создана и ни одной сделки — в таблице есть
-    assert dead["data_class"] == "partial" and dead["o_mc_60m"] is None
+    assert dead["data_class"] == "full" and dead["q_feed_5m"] is False and dead["o_mc_60m"] is None
 
 
 def test_realistic_return_costs():
@@ -101,7 +101,7 @@ async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
         monkeypatch.setattr(asyncpg.connection.Connection, "transaction", spy)
         summary = await M.run(db, None, day="2026-11-20", send=False, progress=lambda m: None, out_dir=str(tmp_path))
         assert seen == [{"readonly": True, "isolation": "repeatable_read"}]
-        assert "монет 3 (полные 1, частичные 2, без начала 0)" in summary      # OLD родилась раньше — не в эти сутки
+        assert "монет 3 (полные 2, частичные 1, без начала 0)" in summary      # OLD родилась раньше — не в эти сутки
         f = next((tmp_path / "2026-11-20").glob("market_coins_*.csv.gz"))
         with gzip.open(f, "rt", encoding="utf-8") as fh:
             got = {r["mint"]: r for r in csv.DictReader(fh, delimiter=";")}

@@ -119,10 +119,12 @@ def start(rows: list[Tr], tok_row: dict[str, Any] | None) -> dict[str, Any]:
         dev, dev_src = first.wallet, "first_buy"           # покупка в транзакции создания — дев (приближённо)
     early = upto(rows, slot_at(s0, 300)) if s0 is not None else []
     small = sum(1 for r in early if r.sol < SMALL_SOL)
-    full = bool(src == "tokens" and any(r.src == "t" for r in early))
-    cls = "full" if full else ("partial" if observed else "no_start")
+    # класс решается в момент создания (событие создания пришло → бот пишет все сделки монеты 30 мин), а не по тому,
+    # были ли потом сделки: иначе в отбор попало бы будущее. Были ли сделки основного потока — только флаг качества
+    cls = "full" if src == "tokens" else ("partial" if observed else "no_start")
     return {"s0": s0, "creation_source": src, "observed": observed, "dev": dev, "dev_source": dev_src,
-            "data_class": cls, "q_small_trades_5m": small, "q_rows_5m": len(early)}
+            "data_class": cls, "q_small_trades_5m": small, "q_rows_5m": len(early),
+            "q_feed_5m": any(r.src == "t" for r in early)}
 
 
 def creation(rows: list[Tr], st: dict[str, Any]) -> dict[str, Any]:
@@ -273,6 +275,7 @@ def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None) -> dict[
                            "creation_source": st["creation_source"], "data_class": st["data_class"],
                            "dev": st["dev"], "dev_source": st["dev_source"],
                            "q_rows_5m": st["q_rows_5m"], "q_small_trades_5m": st["q_small_trades_5m"],
+                           "q_feed_5m": st["q_feed_5m"],
                            "q_rows_total": len(rows)}
     if tok_row and tok_row.get("created_at") is not None and st["creation_source"] == "tokens":
         row["creation_ts"] = tok_row["created_at"].timestamp()
@@ -362,7 +365,8 @@ async def load_rows(con: Any, mints: list[str], since: datetime, until: datetime
 README = """Рынок pump.fun: одна строка на монету, рождённую в эти UTC-сутки (все монеты, включая умершие сразу).
 Разделитель «;», числа с точкой. Полное описание колонок, определений и пре-регистрации — в документе
 «Рынок: схема и пре-регистрация». Коротко:
-  data_class: full — видим событие создания и все сделки первых 30 мин любого размера; partial — начало видно, но
+  data_class: full — пришло событие создания (бот пишет все сделки монеты 30 мин; q_feed_5m — правда ли писал);
+    partial — начало видно, но
     только сделки от 0.2 SOL (поток всего рынка); no_start — начало монеты не видно (признаки не считаются).
   c_* — запуск (к блоку создания +5): дев, бандлы (покупки в блоке создания, не дев), снайперы (+1…+5 блоков) —
     ПРИБЛИЖЁННО: источник финансирования кошельков и переводы токенов в данных не видны.
