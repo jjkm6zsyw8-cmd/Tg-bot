@@ -39,9 +39,9 @@ def setup_logging(level: str, name: str) -> None:
 # разовые команды (run_tool): новая команда — и сюда, иначе «неизвестная команда» (tests/test_cli.py)
 TOOLS = ("recluster", "history", "verify", "real-check", "real-export", "lookalike", "dune-scout", "cobuyers",
          "patterns", "dips", "whynot", "migration", "research", "copycheck", "jupcheck", "trendfeat", "hunt", "ppcost",
-         "datacheck", "pdcheck", "shadowwhy", "exitdata")
+         "datacheck", "pdcheck", "shadowwhy", "exitdata", "marketcoins")
 # 01.12 (Фаза 2): команды только для чтения — без обновления схемы при запуске (в нём есть UPDATE)
-READ_ONLY_TOOLS = ("exitdata",)
+READ_ONLY_TOOLS = ("exitdata", "marketcoins")
 
 
 async def main(cmd: str) -> None:
@@ -364,6 +364,16 @@ async def run_tool(cmd: str, db: Database) -> None:
                                  days=float(args[args.index("--days") + 1]) if "--days" in args else 10.0,
                                  send="--no-send" not in args,
                                  progress=lambda m: print(m, file=sys.stderr, flush=True)))
+    elif cmd == "marketcoins":
+        # 01.12 (Фаза 5): рынок — одна строка на монету, только чтение:
+        # python -m scanner marketcoins --day 2026-11-26 [--to 2026-11-27] [--limit 200] [--no-send]
+        from .config import load_env
+        from .analytics.marketcoins import run as market_run
+        print(await market_run(db, load_env(), day=args[args.index("--day") + 1] if "--day" in args else None,
+                               until=args[args.index("--to") + 1] if "--to" in args else None,
+                               send="--no-send" not in args,
+                               limit=int(args[args.index("--limit") + 1]) if "--limit" in args else None,
+                               progress=lambda m: print(m, file=sys.stderr, flush=True)))
     elif cmd == "ppcost":
         # 27.11: сколько PumpPortal стоил в SOL по дням: python -m scanner ppcost [--days 30]
         from .analytics.datacheck import pp_cost_text
