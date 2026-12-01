@@ -1,21 +1,24 @@
 """Фаза 5 (01.12, владелец: «анализ всего рынка вместо 871 сделки бота»): таблица «одна строка на монету» по всем
-монетам pump.fun, созданным за UTC-сутки, — признаки первых секунд и минут и то, что было с монетой потом.
+монетам pump.fun, рождённым за UTC-сутки, — признаки первых секунд и минут, качество данных и что было потом.
 
-ТОЛЬКО ЧТЕНИЕ, как exitdata: одна транзакция READ ONLY, без обновления схемы при запуске, торговлю и настройки не
-трогает, ключей не читает. Файлы — logs/marketcoins/<сутки>/ на сервере и документами в Telegram (тема «Система»),
-части по ≤ 20 МБ (столько проходит пересылкой в чат).
+ТОЛЬКО ЧТЕНИЕ БАЗЫ: одна транзакция READ ONLY (Postgres сам отклонит любую запись), обновление схемы при запуске
+пропускается (__main__.READ_ONLY_TOOLS). Торговлю, настройки, кошельки и ключи не трогает: модуль не импортирует
+исполнитель и не читает real_wallets / .env-ключи. Побочные действия (все): папка logs/marketcoins/<сутки>/, в ней
+CSV-части и README.txt; сообщение-итог и файлы в Telegram (тема «Система») через токен бота; чтение kv `topics` и
+`sol_usd`. Части файла по ≤ 20 МБ (столько проходит пересылкой в чат).
 
-Откуда данные (таблица → что берём):
-  tokens         — создание монеты, если событие пришло: блок и время создания, создатель, ссылки, миграция
-  trades         — сделки основного потока бота; для монет, о создании которых бот узнал, это ВСЕ сделки первых
-                   30 мин любого размера (pumpdata → основной поток, пока PumpPortal молчит), плюс слежка Helius
-  market_trades  — поток pumpdata по всему рынку: сделки от 0.2 SOL (и все сделки «горячих» монет), хранится 7 дней
+Таблицы: tokens (событие создания), trades (основной поток: сделки новых монет 30 мин — pumpdata, пока молчит
+PumpPortal, — и слежка Helius), market_trades (поток pumpdata по всему рынку: от 0.2 SOL и все сделки «горячих» монет).
 
-Две части строки разделены и считаются разными функциями:
-  признаки (f*, c_*) — features(rows_upto, …): получает ТОЛЬКО сделки с блоком ≤ блока горизонта; будущих сделок в
-                       функцию не передаётся вовсе (тест: добавление поздних сделок признаки не меняет);
-  исходы (o_*)        — outcomes(rows, …): цены и максимумы после входа; в признаки не попадают.
-Часы — блоки от блока создания (0.2151 с на блок, замер по данным 17–22.11); время сделок в базе — целые секунды.
+ПОЛНОТА НЕ ГАРАНТИРОВАНА АРХИТЕКТУРОЙ (ingest/receiver.py): сделки pumpdata идут в основной поток только пока
+PumpPortal молчит 10 мин (pd_route → pp_silent), не для монет и кошельков слежки Helius, очереди при переполнении
+отбрасывают (receiver.queue, pumpdata MAX_QUEUE), при обрыве потока сделки теряются. Поэтому полнота ИЗМЕРЯЕТСЯ:
+каждая сделка от 0.2 SOL из market_trades за первые 30 мин должна найтись и в trades (тот же поток, все размеры);
+доля найденных — q_capture_30m. analysis_eligible = подтверждённое создание И q_capture_30m ≥ 0.98.
+
+Признаки (c_*, fH_*) считаются функциями creation() / features() ТОЛЬКО по сделкам с блоком ≤ блока горизонта —
+срез делается до вызова, внутри проверяется assert. Исходы (o_*, net_*) — outcomes(); в правила входа не идут.
+Часы — блоки от блока создания (0.2151 с на блок, замер 17–22.11); время сделок в базе — целые секунды блока.
 
 Сервер: docker compose run --rm --no-deps -T bot marketcoins --day 2026-11-26 [--to 2026-11-27] [--no-send]
 """
@@ -25,27 +28,37 @@ import math
 import os
 import resource
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 from ..ingest.pumpdata import curve_reserves
+from .curve import reserves_for_mc
 from .research import GzCsv, _send
 
 OUT_DIR = os.environ.get("MARKETCOINS_DIR", "/app/logs/marketcoins")
-SLOT_S = 0.2151
-HORIZONS_S = (30, 60, 120, 300)          # признаки: что известно к 30 с, 1, 2, 5 мин после создания
-EXITS_MIN = (5, 15, 30, 60)               # исходы: цена через 5, 15, 30, 60 мин после создания
+SLOT_S = 0.2151                           # секунд на блок (замер по 761 позиции и созданию монет 17–22.11)
+HORIZONS_S = (30, 60, 120, 300)           # решение на 30 с, 1, 2, 5 мин после создания
+EXITS_MIN = (5, 15, 30, 60)               # цены через 5, 15, 30, 60 мин после создания
+EXIT_MAIN_MIN, EXIT_SEC_MIN = 15, 60      # главный выход (пре-регистрация) и вторичный
 DELAY_SLOTS = 4                           # вход через 0.86 с после решения (замер тени: 4 блока)
-DELAY_SLOW_SLOTS = 11                     # 2.4 с: поток pumpdata опаздывает ~1.5 с — проверка чувствительности
-WINDOW_S = 3600 + 120                     # берём сделки монеты на 62 мин от создания
-INITIAL_MC = 27.958993476234856           # MC кривой pump.fun до первой покупки (30 SOL / 1.073 млрд × 1 млрд)
-FRESH_MC = 45.0                           # первая сделка на кривой дешевле — значит, видим начало монеты
-BIG_BUY_SOL = 1.0                         # «крупная покупка» — от 1 SOL одной сделкой
-SNIPER_SLOTS = 5                          # «снайперы» — покупки в блоках создания +1 … +5 (~1 с)
-SMALL_SOL = 0.2                           # меньше — поток всего рынка не хранит (только у полных монет)
+DELAY_SLOW_SLOTS = 11                     # 2.37 с: поток pumpdata опаздывает ~1.5 с — проверка чувствительности
+WINDOW_S = 3600 + 120                     # сделки монеты берём на 62 мин от создания
+FULL_WINDOW_S = 1800                      # окно, где основной поток пишет все сделки новой монеты
+INITIAL_MC = 30.0 / 1_073_000_000.0 * 1e9  # 27.96 SOL: константы кривой pump.fun (30 SOL / 1.073 млрд вирт.)
+FRESH_MC = 45.0                           # первая сделка дешевле — видно начало монеты (до неё куплено ≤ ~8 SOL)
+BIG_BUY_SOL = 1.0
+SNIPER_SLOTS = 5
+SMALL_SOL = 0.2
 SUPPLY = 1_000_000_000.0
+CAPTURE_MIN = 0.98                        # доля сделок от 0.2 SOL первых 30 мин, найденных в основном потоке
+STALE_S = 60                              # вне окна полного захвата цена годна, если сделке не больше 60 с
+CURVE_DONE_SOL = 85.0                     # кривая закрывается при ~85 SOL настоящих — дальше PumpSwap
+POOL_SOL_MIN = 85.0                       # PumpSwap: SOL в пуле при миграции (нижняя граница, для оценки)
+FEE_BPS = 125                             # комиссия кривой: 0.95% + 0.30% (real/pump.py FEE_BPS)
+TX_SOL = 0.0003 + 0.00001 + 0.000005      # на ОДНУ транзакцию: приоритет + чаевые + подпись (executor.fees_sol)
+STAKES_USD = (10.0, 1000.0)
 BATCH = 300
 PART_BYTES = 20_000_000
 
@@ -60,12 +73,13 @@ class Tr:
     tok: float
     mc: float
     pool: str
-    src: str                               # t — trades (основной поток), m — market_trades
+    src: str                              # t — trades (основной поток), m — market_trades
+    key: str = ""                         # pd:блок:номер:сделка (pumpdata) или подпись транзакции
 
 
 def trade_mc(sol: float, tok: float, buy: bool, pool: str, stored: float | None) -> float:
-    """MC после сделки, одинаково для обоих источников: на кривой — по восстановленным резервам (как бот делает для
-    pumpdata), на PumpSwap — средняя цена сделки (резервов пула в потоке нет)."""
+    """MC после сделки одинаково для обоих источников: кривая — по восстановленным резервам (как бот для pumpdata),
+    PumpSwap — средняя цена сделки (резервов пула в потоке нет)."""
     if sol <= 0 or tok <= 0:
         return float(stored or 0.0)
     if pool == "pump":
@@ -74,17 +88,42 @@ def trade_mc(sol: float, tok: float, buy: bool, pool: str, stored: float | None)
     return sol / tok * SUPPLY
 
 
-def dedupe(rows: Iterable[Tr]) -> list[Tr]:
-    """Одна сделка из двух таблиц / двух источников — один раз (блок, кошелёк, сторона, токены)."""
-    seen: set[tuple[int, str, bool, int]] = set()
-    out = []
-    for r in sorted(rows, key=lambda r: (r.slot, r.src != "t", r.ts)):
-        k = (r.slot, r.wallet, r.buy, int(round(r.tok)))
-        if k in seen:
+def _approx(r: Tr) -> tuple[int, str, bool, int]:
+    return (r.slot, r.wallet, r.buy, int(round(r.tok)))
+
+
+def dedupe(rows: list[Tr]) -> tuple[list[Tr], dict[str, int], list[tuple[int, bool]]]:
+    """Одна сделка из двух таблиц — один раз.
+    Точно: строка pumpdata в trades имеет подпись pd:блок:номер:сделка — тот же ключ, что у market_trades.
+    Приближённо: сделки слежки Helius / PumpPortal (настоящие подписи) — по (блок, кошелёк, сторона, токены);
+    каждая строка trades «гасит» не больше одной строки market_trades. Если такой ключ не уникален — риск склейки
+    (collision): две разные сделки одного кошелька в одном блоке с теми же токенами.
+    Возвращает строки, счётчики и для каждой строки market_trades — (блок, нашлась ли в trades)."""
+    t_rows = [r for r in rows if r.src == "t"]
+    m_rows = [r for r in rows if r.src == "m"]
+    pd_keys = {r.key for r in t_rows if r.key.startswith("pd:")}
+    other = Counter(_approx(r) for r in t_rows if not r.key.startswith("pd:"))
+    m_count = Counter(_approx(r) for r in m_rows)
+    st = {"exact": 0, "approx": 0, "collision": 0}
+    keep = list(t_rows)
+    seen_m: list[tuple[int, bool]] = []
+    for r in m_rows:
+        if r.key in pd_keys:
+            st["exact"] += 1
+            seen_m.append((r.slot, True))
             continue
-        seen.add(k)
-        out.append(r)
-    return out
+        k = _approx(r)
+        if other[k] > 0:
+            other[k] -= 1
+            st["approx"] += 1
+            if m_count[k] > 1:
+                st["collision"] += 1
+            seen_m.append((r.slot, True))
+            continue
+        seen_m.append((r.slot, False))
+        keep.append(r)
+    keep.sort(key=lambda r: (r.slot, r.src != "t", r.key))
+    return keep, st, seen_m
 
 
 def slot_at(s0: int, seconds: float) -> int:
@@ -103,60 +142,39 @@ def upto(rows: list[Tr], slot: int) -> list[Tr]:
     return rows[:lo]
 
 
-def start(rows: list[Tr], tok_row: dict[str, Any] | None) -> dict[str, Any]:
-    """Начало монеты: блок и время создания, создатель, видно ли начало, класс полноты данных. Только первые блоки."""
+def start(rows: list[Tr], tok_row: dict[str, Any] | None, seen_m: list[tuple[int, bool]]) -> dict[str, Any]:
+    """Начало монеты и качество данных. Когорта и признаки начала — по первым блокам; качество захвата
+    (q_capture_30m) — по 30 мин и потому только фильтр данных, не признак."""
     s0, src = None, ""
     if tok_row and tok_row.get("created_slot"):
         s0, src = int(tok_row["created_slot"]), "tokens"
     elif rows:
         s0, src = rows[0].slot, "first_trade"
     first = rows[0] if rows else None
-    observed = bool(src == "tokens" or (first is not None and first.pool == "pump" and 0 < first.mc <= FRESH_MC))
+    fresh = first is not None and first.pool == "pump" and 0 < first.mc <= FRESH_MC
+    cohort = "confirmed" if src == "tokens" else ("first_seen" if fresh else "unknown")
+    observed = cohort != "unknown"
     dev, dev_src = None, ""
     if tok_row and tok_row.get("deployer"):
         dev, dev_src = tok_row["deployer"], "tokens"
     elif first is not None and observed and first.buy and first.slot == s0:
-        dev, dev_src = first.wallet, "first_buy"           # покупка в транзакции создания — дев (приближённо)
+        dev, dev_src = first.wallet, "first_buy"            # покупка в транзакции создания (approximate)
     early = upto(rows, slot_at(s0, 300)) if s0 is not None else []
-    small = sum(1 for r in early if r.sol < SMALL_SOL)
-    # класс решается в момент создания (событие создания пришло → бот пишет все сделки монеты 30 мин), а не по тому,
-    # были ли потом сделки: иначе в отбор попало бы будущее. Были ли сделки основного потока — только флаг качества
-    cls = "full" if src == "tokens" else ("partial" if observed else "no_start")
-    return {"s0": s0, "creation_source": src, "observed": observed, "dev": dev, "dev_source": dev_src,
-            "data_class": cls, "q_small_trades_5m": small, "q_rows_5m": len(early),
-            "q_feed_5m": any(r.src == "t" for r in early)}
-
-
-def creation(rows: list[Tr], st: dict[str, Any]) -> dict[str, Any]:
-    """Признаки запуска: что видно к блоку создания +5 (~1 с) — дев, бандлы, снайперы (приближённо, см. README)."""
-    s0, dev = st["s0"], st["dev"]
-    out = {"c_dev_buy_sol": 0.0, "c_dev_tok_share": 0.0, "c_bundle_n": 0, "c_bundle_sol": 0.0,
-           "c_bundle_tok_share": 0.0, "c_sniper_n": 0, "c_sniper_sol": 0.0, "c_sniper_tok_share": 0.0}
-    if s0 is None or not st["observed"]:
-        return {k: None for k in out}
-    bundle: set[str] = set()
-    for r in upto(rows, s0 + SNIPER_SLOTS):
-        if not r.buy:
-            continue
-        if r.wallet == dev:
-            if r.slot == s0:
-                out["c_dev_buy_sol"] += r.sol
-                out["c_dev_tok_share"] += r.tok / SUPPLY
-        elif r.slot == s0:
-            bundle.add(r.wallet)
-            out["c_bundle_sol"] += r.sol
-            out["c_bundle_tok_share"] += r.tok / SUPPLY
-        elif r.wallet not in bundle:
-            out["c_sniper_sol"] += r.sol
-            out["c_sniper_tok_share"] += r.tok / SUPPLY
-    out["c_bundle_n"] = len(bundle)
-    out["c_sniper_n"] = len({r.wallet for r in upto(rows, s0 + SNIPER_SLOTS)
-                             if r.buy and r.slot > s0 and r.wallet != dev and r.wallet not in bundle})
-    return out
+    full_end = slot_at(s0, FULL_WINDOW_S) if s0 is not None else -1
+    m30 = [ok for sl, ok in seen_m if sl <= full_end]
+    t30 = sum(1 for r in upto(rows, full_end) if r.src == "t") if s0 is not None else 0
+    capture = (sum(m30) / len(m30)) if m30 else (1.0 if t30 else None)
+    eligible = bool(cohort == "confirmed" and capture is not None and capture >= CAPTURE_MIN and t30 > 0)
+    cls = "full" if eligible else {"confirmed": "confirmed_gaps", "first_seen": "partial"}.get(cohort, "no_start")
+    return {"s0": s0, "creation_source": src, "cohort": cohort, "observed": observed, "dev": dev,
+            "dev_source": dev_src, "data_class": cls, "analysis_eligible": eligible,
+            "q_capture_30m": capture, "q_m_rows_30m": len(m30), "q_t_rows_30m": t30,
+            "q_feed_5m": any(r.src == "t" for r in early), "q_rows_5m": len(early),
+            "q_small_trades_5m": sum(1 for r in early if r.sol < SMALL_SOL)}
 
 
 def groups(rows: list[Tr], st: dict[str, Any]) -> tuple[set[str], set[str]]:
-    """Кошельки бандлов (покупка в блоке создания, не дев) и снайперов (блоки +1…+5) — из первых блоков."""
+    """Бандлы (купили в блоке создания, не дев) и снайперы (блоки +1…+5) — только первые блоки (approximate)."""
     s0, dev = st["s0"], st["dev"]
     if s0 is None or not st["observed"]:
         return set(), set()
@@ -165,9 +183,26 @@ def groups(rows: list[Tr], st: dict[str, Any]) -> tuple[set[str], set[str]]:
     return bundle, {r.wallet for r in early if r.slot > s0} - bundle
 
 
+def creation(rows: list[Tr], st: dict[str, Any], bundle: set[str], snipers: set[str]) -> dict[str, Any]:
+    """Запуск: известно к блоку создания +5 (~1.1 с)."""
+    keys = ("c_dev_buy_sol", "c_dev_tok_share", "c_bundle_n", "c_bundle_sol", "c_bundle_tok_share", "c_sniper_n",
+            "c_sniper_sol", "c_sniper_tok_share")
+    if st["s0"] is None or not st["observed"]:
+        return dict.fromkeys(keys)
+    s0, dev = st["s0"], st["dev"]
+    early = [r for r in upto(rows, s0 + SNIPER_SLOTS) if r.buy]
+    assert all(r.slot <= s0 + SNIPER_SLOTS for r in early)
+    dv = [r for r in early if dev and r.wallet == dev and r.slot == s0]
+    bd = [r for r in early if r.wallet in bundle and r.slot == s0]
+    sn = [r for r in early if r.wallet in snipers]
+    return {"c_dev_buy_sol": sum(r.sol for r in dv), "c_dev_tok_share": sum(r.tok for r in dv) / SUPPLY,
+            "c_bundle_n": len(bundle), "c_bundle_sol": sum(r.sol for r in bd),
+            "c_bundle_tok_share": sum(r.tok for r in bd) / SUPPLY, "c_sniper_n": len(snipers),
+            "c_sniper_sol": sum(r.sol for r in sn), "c_sniper_tok_share": sum(r.tok for r in sn) / SUPPLY}
+
+
 def features(rows_upto: list[Tr], h_s: int, st: dict[str, Any], bundle: set[str], snipers: set[str]) -> dict[str, Any]:
     """Признаки на горизонте h: на вход — ТОЛЬКО сделки с блоком ≤ блока горизонта (срез делает вызывающий)."""
-    p = f"f{h_s}_"
     s_h = slot_at(st["s0"], h_s)
     assert all(r.slot <= s_h for r in rows_upto), "в признаки попала сделка позже горизонта"
     buys = [r for r in rows_upto if r.buy]
@@ -183,14 +218,13 @@ def features(rows_upto: list[Tr], h_s: int, st: dict[str, Any], bundle: set[str]
     top = sorted(by_w.values(), reverse=True)
     holders = sorted((v for v in hold.values() if v > 0), reverse=True)
 
-    def sold_frac(ws: set[str] | None, w1: str | None = None) -> float | None:
-        sel = (lambda w: w == w1) if w1 else (lambda w: w in (ws or set()))
+    def sold_frac(sel: Callable[[str], bool]) -> float | None:
         b = sum(r.tok for r in buys if sel(r.wallet))
-        s = sum(r.tok for r in sells if sel(r.wallet))
-        return min(1.0, s / b) if b > 0 else None
+        return min(1.0, sum(r.tok for r in sells if sel(r.wallet)) / b) if b > 0 else None
 
     dev = st["dev"]
     l30 = [r for r in rows_upto if r.slot > s_h - math.ceil(30 / SLOT_S)]
+    tot_tok = sum(r.tok for r in rows_upto)
     mc_last = mcs[-1] if mcs else None
     mc_max = max(mcs) if mcs else None
     out = {
@@ -198,8 +232,7 @@ def features(rows_upto: list[Tr], h_s: int, st: dict[str, Any], bundle: set[str]
         "n_buyers": len({r.wallet for r in buys}), "n_sellers": len({r.wallet for r in sells}),
         "buy_sol": buy_sol, "sell_sol": sell_sol, "vol_sol": buy_sol + sell_sol, "net_sol": buy_sol - sell_sol,
         "mc_last": mc_last, "mc_max": mc_max,
-        "mc_vwap": (sum(r.sol for r in rows_upto) / sum(r.tok for r in rows_upto) * SUPPLY)
-        if rows_upto and sum(r.tok for r in rows_upto) > 0 else None,
+        "mc_vwap": sum(r.sol for r in rows_upto) / tot_tok * SUPPLY if tot_tok > 0 else None,
         "chg_last": (mc_last / INITIAL_MC - 1) if mc_last and st["observed"] else None,
         "dd_from_max": (mc_last / mc_max - 1) if mc_last and mc_max else None,
         "big_buy_n": sum(1 for r in buys if r.sol >= BIG_BUY_SOL),
@@ -209,30 +242,100 @@ def features(rows_upto: list[Tr], h_s: int, st: dict[str, Any], bundle: set[str]
         "top10_hold_share_approx": sum(holders[:10]) / SUPPLY if holders else 0.0,
         "dev_buy_sol": sum(r.sol for r in buys if dev and r.wallet == dev),
         "dev_sell_sol": sum(r.sol for r in sells if dev and r.wallet == dev),
-        "dev_sold_frac": sold_frac(None, dev) if dev else None,
-        "bundle_sold_frac": sold_frac(bundle) if bundle else None,
-        "sniper_sold_frac": sold_frac(snipers) if snipers else None,
+        "dev_sell_n": sum(1 for r in sells if dev and r.wallet == dev),
+        "dev_sold_frac": sold_frac(lambda w: w == dev) if dev else None,
+        "bundle_sold_n": len({r.wallet for r in sells if r.wallet in bundle}),
+        "bundle_sold_frac": sold_frac(lambda w: w in bundle) if bundle else None,
+        "sniper_sold_n": len({r.wallet for r in sells if r.wallet in snipers}),
+        "sniper_sold_frac": sold_frac(lambda w: w in snipers) if snipers else None,
         "l30_buys": sum(1 for r in l30 if r.buy), "l30_buyers": len({r.wallet for r in l30 if r.buy}),
         "l30_net_sol": sum(r.sol if r.buy else -r.sol for r in l30),
         "idle_s": (s_h - rows_upto[-1].slot) * SLOT_S if rows_upto else None,
     }
-    return {p + k: v for k, v in out.items()}
+    return {f"f{h_s}_{k}": v for k, v in out.items()}
 
 
-def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None) -> dict[str, Any]:
-    """Исходы: цены после создания и после каждого возможного входа. В признаки не идут."""
-    s0 = st["s0"]
+def price_at(rows: list[Tr], slot: int, s0: int) -> dict[str, Any]:
+    """Цена в блоке slot — последняя сделка с блоком ≤ slot (после неё сделок нет — цена кривой та же).
+    Кроме цены — её блок, время, возраст, сделок за 30 с до точки, площадка."""
+    seen = [r for r in upto(rows, slot) if r.mc > 0]
+    if not seen:
+        return {"mc": None, "slot": None, "ts": None, "age_s": None, "n30": 0, "pool": None}
+    r = seen[-1]
+    return {"mc": r.mc, "slot": r.slot, "ts": r.ts, "age_s": (slot - r.slot) * SLOT_S,
+            "n30": sum(1 for x in seen if x.slot > slot - math.ceil(30 / SLOT_S)), "pool": r.pool}
+
+
+def price_ok(p: dict[str, Any], slot: int, s0: int, eligible: bool) -> str | None:
+    """Пре-регистрация: можно ли по этой цене считать исполнение. None — можно, иначе причина.
+    В окне полного захвата (30 мин, монета analysis_eligible) цена годна при любом возрасте: на кривой цена меняется
+    только сделками, а их мы видим все, — отбросить «старые» цены значило бы выкинуть умершие монеты и завысить итог.
+    Вне окна видны только сделки от 0.2 SOL — цена годна, если сделке не больше STALE_S."""
+    if not eligible:
+        return "not_eligible"
+    if p["mc"] is None:
+        return "no_price"
+    if p["pool"] != "pump":
+        return "pool_mismatch"
+    if slot > slot_at(s0, FULL_WINDOW_S) and p["age_s"] is not None and p["age_s"] > STALE_S:
+        return "stale_after_capture"
+    return None
+
+
+def realistic_return(entry_mc: float | None, exit_mc: float | None, stake_sol: float = 0.136,
+                     fee_bps: float = FEE_BPS, tx_sol: float = TX_SOL) -> float | None:
+    """Итог круга на кривой после издержек — формула бота и симулятора Фазы 2 (paper.buy_fill / sell_fill):
+    покупка: из stake вычитается tx_sol (одна транзакция), с остатка 1.25%, токены — по резервам кривой при entry_mc
+    (наше влияние на цену); продажа всех токенов по резервам при exit_mc, минус 1.25% и tx_sol второй транзакции.
+    Нет цены или она не число — None (мёртвая монета не роняет прогон)."""
+    from .paper import buy_fill, sell_fill
+    try:
+        if not entry_mc or not exit_mc or entry_mc <= 0 or exit_mc <= 0 or stake_sol <= tx_sol:
+            return None
+        tok = buy_fill(float(entry_mc), stake_sol, fee_bps, tx_sol).tokens
+        return sell_fill(float(exit_mc), tok, fee_bps, tx_sol).sol / stake_sol - 1
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def pumpswap_return(entry_mc: float, exit_mc: float, stake_sol: float, fee_bps: float = FEE_BPS,
+                    tx_sol: float = TX_SOL) -> float | None:
+    """Exploratory: вход на кривой, выход уже в пуле PumpSwap. Резервов пула нет — пул считается не меньше 85 SOL
+    (столько уходит в пул при миграции), продажа по постоянному произведению с этим пулом, комиссия 1.25% (с запасом).
+    Это приближение, не исполнение: в главный итог не идёт."""
+    from .paper import buy_fill
+    try:
+        tok = buy_fill(float(entry_mc), stake_sol, fee_bps, tx_sol).tokens
+        value = tok * float(exit_mc) / SUPPLY
+        out = POOL_SOL_MIN * value / (POOL_SOL_MIN + value)
+        return (out * (1 - fee_bps / 10_000) - tx_sol) / stake_sol - 1
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def entry_impact(entry_mc: float, stake_sol: float) -> tuple[float | None, str | None]:
+    """Наше влияние на цену при покупке (средняя цена / цена до нас − 1) и можно ли купить столько на кривой."""
+    from .paper import buy_fill
+    v_sol, _ = reserves_for_mc(entry_mc)
+    net_in = (stake_sol - TX_SOL) * (1 - FEE_BPS / 10_000)
+    if net_in > CURVE_DONE_SOL - max(0.0, v_sol - 30.0):
+        return None, "exceeds_curve"                       # покупка закрыла бы кривую — так не исполнить
+    tok = buy_fill(entry_mc, stake_sol, FEE_BPS, TX_SOL).tokens
+    return (net_in / tok * SUPPLY) / entry_mc - 1 if tok > 0 else None, None
+
+
+def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None, sol_usd: float | None
+             ) -> dict[str, Any]:
+    """Исходы: цены после создания и после каждого входа, итоги после издержек. В признаки не идут."""
+    s0, ok = st["s0"], st["analysis_eligible"]
     out: dict[str, Any] = {}
-    end = slot_at(s0, 3600)
-    win = [r for r in upto(rows, end) if r.mc > 0]
-
-    def last_mc(slot: int) -> tuple[float | None, float | None]:
-        seen = upto(win, slot)
-        return (seen[-1].mc, (slot - seen[-1].slot) * SLOT_S) if seen else (None, None)
-
+    win = [r for r in upto(rows, slot_at(s0, 3600)) if r.mc > 0]
+    exits: dict[int, dict[str, Any]] = {}
     for m in EXITS_MIN:
-        mc, idle = last_mc(slot_at(s0, m * 60))
-        out[f"o_mc_{m}m"], out[f"o_idle_{m}m"] = mc, idle
+        p = price_at(rows, slot_at(s0, m * 60), s0)
+        exits[m] = p
+        for k, v in p.items():
+            out[f"o_exit{m}m_{k}"] = v
     if win:
         top = max(win, key=lambda r: r.mc)
         out.update(o_max_mc_60m=top.mc, o_t_max_s=(top.slot - s0) * SLOT_S, o_min_mc_60m=min(r.mc for r in win))
@@ -242,62 +345,94 @@ def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None)
         out[f"o_reach_{x}_from_create"] = (out["o_max_mc_60m"] >= INITIAL_MC * (1 + x / 100)) \
             if out["o_max_mc_60m"] and st["observed"] else None
     amm = next((r for r in win if r.pool != "pump"), None)
-    mig_at = tok_row.get("migrated_at") if tok_row else None
     t_mig = (amm.slot - s0) * SLOT_S if amm else None
+    mig_at = tok_row.get("migrated_at") if tok_row else None
     if t_mig is None and mig_at is not None and tok_row and tok_row.get("created_at") is not None:
-        t_mig = (mig_at - tok_row["created_at"]).total_seconds()
-        t_mig = t_mig if t_mig <= 3600 else None
+        d = (mig_at - tok_row["created_at"]).total_seconds()
+        t_mig = d if d <= 3600 else None
     out["o_migrated_60m"], out["o_t_migrate_s"] = t_mig is not None, t_mig
+    stakes = {usd: (usd / sol_usd if sol_usd else None) for usd in STAKES_USD}
+    out["sol_usd"], out["stake_sol_10"], out["stake_sol_1000"] = sol_usd, stakes[10.0], stakes[1000.0]
+    s_main, s_sec = slot_at(s0, EXIT_MAIN_MIN * 60), slot_at(s0, EXIT_SEC_MIN * 60)
+    x_main, x_sec = exits[EXIT_MAIN_MIN], exits[EXIT_SEC_MIN]
     for h in HORIZONS_S:
         s_h = slot_at(s0, h)
+        entries = {}
         for tag, d in (("", DELAY_SLOTS), ("_slow", DELAY_SLOW_SLOTS)):
-            out[f"o_entry_mc_{h}{tag}"] = last_mc(s_h + d)[0]
+            p = price_at(rows, s_h + d, s0)
+            entries[tag] = (p, s_h + d)
+            for k, v in p.items():
+                out[f"o_entry{h}{tag}_{k}"] = v
         after = [r.mc for r in win if r.slot > s_h + DELAY_SLOTS]
         out[f"o_max_after_{h}"] = max(after) if after else None
         out[f"o_min_after_{h}"] = min(after) if after else None
-    out["o_rows_after_30m"] = sum(1 for r in win if r.slot > slot_at(s0, 1800))
+
+        def net(entry: tuple[dict[str, Any], int], ex: dict[str, Any], ex_slot: int, stake: float | None
+                ) -> tuple[float | None, str | None]:
+            if stake is None:
+                return None, "no_sol_price"
+            why = price_ok(entry[0], entry[1], s0, ok) or price_ok(ex, ex_slot, s0, ok)
+            if why:
+                return None, why
+            if ex_slot <= entry[1]:
+                return None, "exit_before_entry"
+            r = realistic_return(entry[0]["mc"], ex["mc"], stake)
+            return (r, None) if r is not None else (None, "no_price")
+
+        p10 = stakes[10.0]
+        out[f"net_{h}"], out[f"why_{h}"] = net(entries[""], x_main, s_main, p10)
+        out[f"net_{h}_slow"], out[f"why_{h}_slow"] = net(entries["_slow"], x_main, s_main, p10)
+        out[f"net_{h}_x60"], out[f"why_{h}_x60"] = net(entries[""], x_sec, s_sec, p10)
+        n1000, w1000 = net(entries[""], x_main, s_main, stakes[1000.0])
+        imp, why_imp = (entry_impact(entries[""][0]["mc"], stakes[1000.0])
+                        if stakes[1000.0] and entries[""][0]["mc"] and entries[""][0]["pool"] == "pump"
+                        else (None, None))
+        out[f"net_{h}_1000"], out[f"why_{h}_1000"] = (None, why_imp) if why_imp else (n1000, w1000)
+        out[f"impact_{h}_1000"] = imp
+        # exploratory: выход уже на PumpSwap — оценка, в главный итог не идёт
+        ps = None
+        if (ok and p10 and entries[""][0]["mc"] and entries[""][0]["pool"] == "pump" and x_main["mc"]
+                and x_main["pool"] != "pump"):
+            ps = pumpswap_return(entries[""][0]["mc"], x_main["mc"], p10)
+        out[f"net_{h}_ps_approx"] = ps
+    out["o_rows_after_30m"] = sum(1 for r in win if r.slot > slot_at(s0, FULL_WINDOW_S))
     return out
 
 
-def realistic_return(entry_mc: float, exit_mc: float, stake_sol: float = 0.136, fee_bps: float = 125,
-                     tx_sol: float = 0.000315) -> float:
-    """Итог сделки после издержек: покупка на stake по кривой от entry_mc (наше влияние на цену, 1.25%, сеть),
-    продажа всех токенов по кривой от exit_mc (то же). Та же формула, что у бота и симулятора Фазы 2."""
-    from .paper import buy_fill, sell_fill
-    tok = buy_fill(entry_mc, stake_sol, fee_bps, tx_sol).tokens
-    return sell_fill(exit_mc, tok, fee_bps, tx_sol).sol / stake_sol - 1
-
-
-def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None) -> dict[str, Any]:
-    rows = dedupe(rows)
-    st = start(rows, tok_row)
+def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, sol_usd: float | None = None
+             ) -> dict[str, Any]:
+    rows, dd, seen_m = dedupe(rows)
+    st = start(rows, tok_row, seen_m)
     row: dict[str, Any] = {"mint": mint, "creation_ts": None, "creation_slot": st["s0"],
-                           "creation_source": st["creation_source"], "data_class": st["data_class"],
-                           "dev": st["dev"], "dev_source": st["dev_source"],
-                           "q_rows_5m": st["q_rows_5m"], "q_small_trades_5m": st["q_small_trades_5m"],
-                           "q_feed_5m": st["q_feed_5m"],
-                           "q_rows_total": len(rows)}
+                           "creation_source": st["creation_source"], "cohort": st["cohort"],
+                           "data_class": st["data_class"], "analysis_eligible": st["analysis_eligible"],
+                           "dev": st["dev"], "dev_source": st["dev_source"]}
+    for k in ("q_capture_30m", "q_m_rows_30m", "q_t_rows_30m", "q_feed_5m", "q_rows_5m", "q_small_trades_5m"):
+        row[k] = st[k]
+    row.update(q_rows_total=len(rows), q_dupes_exact=dd["exact"], q_dupes_approx=dd["approx"],
+               q_collision_risk=dd["collision"])
     if tok_row and tok_row.get("created_at") is not None and st["creation_source"] == "tokens":
         row["creation_ts"] = tok_row["created_at"].timestamp()
     elif rows:
         row["creation_ts"] = rows[0].ts
     ts = datetime.fromtimestamp(row["creation_ts"], timezone.utc) if row["creation_ts"] else None
     row["c_hour_utc"], row["c_weekday"] = (ts.hour, ts.weekday()) if ts else (None, None)
-    row["c_social"] = (sum(1 for k in ("twitter", "telegram", "website") if tok_row.get(k)) if tok_row else None)
-    row.update(creation(rows, st))
+    row["c_social"] = sum(1 for k in ("twitter", "telegram", "website") if tok_row.get(k)) if tok_row else None
     if st["s0"] is None:
         return row
     bundle, snipers = groups(rows, st)
+    row.update(creation(rows, st, bundle, snipers))
     for h in HORIZONS_S:
         row.update(features(upto(rows, slot_at(st["s0"], h)), h, st, bundle, snipers))   # срез ДО вызова
-    row.update(outcomes(rows, st, tok_row))
+    row.update(outcomes(rows, st, tok_row, sol_usd))
     return row
 
 
 def columns() -> list[str]:
-    """Порядок колонок файла — по полной строке синтетической монеты (у монет без начала часть колонок пустая)."""
+    """Порядок колонок — по полной строке синтетической монеты (у монет без начала часть колонок пустая)."""
     tok = {"created_slot": 100, "deployer": "D", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
-    return list(coin_row("X", [Tr(100, 0.0, "D", True, 1.0, 1e7, 30.0, "pump", "t")], tok).keys())
+    return list(coin_row("X", [Tr(100, 0.0, "D", True, 1.0, 1e7, 30.0, "pump", "t", "pd:100:0:0")], tok,
+                         73.6).keys())
 
 
 def fmt(v: Any) -> str:
@@ -319,62 +454,74 @@ def fmt(v: Any) -> str:
 
 # ---------------------------------------------------------------------------------------------- чтение базы
 async def load_day(con: Any, day0: datetime, day1: datetime, limit: int | None = None
-                   ) -> tuple[dict[str, dict[str, Any] | None], int]:
+                   ) -> dict[str, dict[str, Any] | None]:
     """Монеты, рождённые в сутки: событие создания в tokens ИЛИ первая сделка монеты в базе попала в эти сутки
-    (раньше сделок нет). Все такие монеты — живые, мёртвые, без продолжения — без исключений по исходу."""
-    toks = {r["mint"]: dict(r) for r in await con.fetch(
+    (раньше сделок и создания нет). Все такие монеты — живые, мёртвые, без продолжения — без исключений по исходу."""
+    coins: dict[str, dict[str, Any] | None] = {r["mint"]: dict(r) for r in await con.fetch(
         """SELECT mint, created_at, created_slot, deployer, twitter, telegram, website, migrated_at FROM tokens
            WHERE created_at >= $1 AND created_at < $2""", day0, day1)}
-    first = await con.fetch(
-        """SELECT d.mint FROM (SELECT DISTINCT mint FROM market_trades WHERE ts >= $1 AND ts < $2
-                               UNION SELECT DISTINCT mint FROM trades WHERE ts >= $1 AND ts < $2) d
-           WHERE NOT EXISTS (SELECT 1 FROM market_trades m WHERE m.mint = d.mint AND m.ts < $1)
-             AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.mint = d.mint AND t.ts < $1)
-             AND NOT EXISTS (SELECT 1 FROM tokens k WHERE k.mint = d.mint AND k.created_at < $1)""", day0, day1)
-    coins: dict[str, dict[str, Any] | None] = dict(toks)
-    for r in first:
+    for r in await con.fetch(
+            """SELECT d.mint FROM (SELECT DISTINCT mint FROM market_trades WHERE ts >= $1 AND ts < $2
+                                   UNION SELECT DISTINCT mint FROM trades WHERE ts >= $1 AND ts < $2) d
+               WHERE NOT EXISTS (SELECT 1 FROM market_trades m WHERE m.mint = d.mint AND m.ts < $1)
+                 AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.mint = d.mint AND t.ts < $1)
+                 AND NOT EXISTS (SELECT 1 FROM tokens k WHERE k.mint = d.mint AND k.created_at < $1)""", day0, day1):
         coins.setdefault(r["mint"], None)
-    mints = sorted(coins)
-    if limit:
-        mints = mints[:limit]
-    return {m: coins[m] for m in mints}, len(first)
+    mints = sorted(coins)[:limit] if limit else sorted(coins)
+    return {m: coins[m] for m in mints}
 
 
 async def load_rows(con: Any, mints: list[str], since: datetime, until: datetime) -> dict[str, list[Tr]]:
     out: dict[str, list[Tr]] = defaultdict(list)
     for r in await con.fetch(
             """SELECT mint, slot, extract(epoch FROM ts) AS ts, trader, is_buy, sol_amount, token_amount, mc_sol,
-                      pool FROM trades WHERE mint = ANY($1::text[]) AND ts >= $2 AND ts < $3 AND slot IS NOT NULL""",
-            mints, since, until):
-        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]),
-                                 float(r["sol_amount"] or 0), float(r["token_amount"] or 0),
-                                 trade_mc(float(r["sol_amount"] or 0), float(r["token_amount"] or 0),
-                                          bool(r["is_buy"]), r["pool"] or "pump", r["mc_sol"]),
-                                 r["pool"] or "pump", "t"))
+                      pool, signature FROM trades
+               WHERE mint = ANY($1::text[]) AND ts >= $2 AND ts < $3 AND slot IS NOT NULL""", mints, since, until):
+        sol, tok, pool = float(r["sol_amount"] or 0), float(r["token_amount"] or 0), r["pool"] or "pump"
+        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]), sol, tok,
+                                 trade_mc(sol, tok, bool(r["is_buy"]), pool, r["mc_sol"]), pool, "t",
+                                 r["signature"] or ""))
     for r in await con.fetch(
-            """SELECT mint, slot, extract(epoch FROM ts) AS ts, trader, is_buy, sol_amount, token_amount, mc_sol, pool
-               FROM market_trades WHERE mint = ANY($1::text[]) AND ts >= $2 AND ts < $3""", mints, since, until):
-        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]),
-                                 float(r["sol_amount"] or 0), float(r["token_amount"] or 0),
-                                 trade_mc(float(r["sol_amount"] or 0), float(r["token_amount"] or 0),
-                                          bool(r["is_buy"]), r["pool"] or "pump", r["mc_sol"]),
-                                 r["pool"] or "pump", "m"))
+            """SELECT mint, slot, idx, sub, extract(epoch FROM ts) AS ts, trader, is_buy, sol_amount, token_amount,
+                      mc_sol, pool FROM market_trades WHERE mint = ANY($1::text[]) AND ts >= $2 AND ts < $3""",
+            mints, since, until):
+        sol, tok, pool = float(r["sol_amount"] or 0), float(r["token_amount"] or 0), r["pool"] or "pump"
+        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]), sol, tok,
+                                 trade_mc(sol, tok, bool(r["is_buy"]), pool, r["mc_sol"]), pool, "m",
+                                 f"pd:{r['slot']}:{r['idx']}:{r['sub']}"))
     return out
 
 
 README = """Рынок pump.fun: одна строка на монету, рождённую в эти UTC-сутки (все монеты, включая умершие сразу).
-Разделитель «;», числа с точкой. Полное описание колонок, определений и пре-регистрации — в документе
-«Рынок: схема и пре-регистрация». Коротко:
-  data_class: full — пришло событие создания (бот пишет все сделки монеты 30 мин; q_feed_5m — правда ли писал);
-    partial — начало видно, но
-    только сделки от 0.2 SOL (поток всего рынка); no_start — начало монеты не видно (признаки не считаются).
-  c_* — запуск (к блоку создания +5): дев, бандлы (покупки в блоке создания, не дев), снайперы (+1…+5 блоков) —
-    ПРИБЛИЖЁННО: источник финансирования кошельков и переводы токенов в данных не видны.
-  fH_* — признаки к H секундам после создания (30, 60, 120, 300): только сделки до этого блока.
-  o_* — исходы (не признаки!): цены через 5/15/30/60 мин, максимум/минимум за час, миграция, цена входа через
-    0.86 с (o_entry_mc_H) и 2.4 с (_slow) после горизонта H, максимум/минимум после входа.
-  MC — капитализация в SOL после сделки (кривая — по восстановленным резервам, PumpSwap — средняя цена сделки).
-  После 30 мин у partial и у монет вне окна бота видны только сделки от 0.2 SOL (o_idle_* — сколько секунд цене).
+Разделитель «;», числа с точкой. Полное описание — в документе «Рынок: схема и пре-регистрация». Коротко:
+
+КОГОРТЫ И КАЧЕСТВО (не признаки):
+  cohort: confirmed — событие создания в эти сутки; first_seen — первая сделка в эти сутки на кривой дешевле 45 SOL
+    (создание не подтверждено, могла родиться раньше); unknown — начало не видно.
+  q_capture_30m — доля сделок от 0.2 SOL первых 30 мин (поток всего рынка), найденных и в основном потоке бота.
+    Полнота архитектурой НЕ гарантирована: её измеряет эта колонка.
+  analysis_eligible = cohort confirmed И q_capture_30m ≥ 0.98 И есть сделки основного потока. Гипотезы — только на них.
+  data_class: full (= analysis_eligible), confirmed_gaps, partial (first_seen), no_start.
+  q_dupes_exact / q_dupes_approx / q_collision_risk — дубли двух таблиц: точно (pd:блок:номер:сделка) и приближённо
+    (блок, кошелёк, сторона, токены — для сделок слежки Helius / PumpPortal). collision — ключ не уникален: две
+    разные сделки одного кошелька в одном блоке могли склеиться. Подписей в потоке нет, поэтому точной гарантии нет.
+
+ПРИЗНАКИ: c_* — к блоку создания +5 (~1.1 с); fH_* — к H = 30, 60, 120, 300 с (только сделки до этого блока).
+  Бандлы, снайперы, топ-10 держателей, дев при dev_source=first_buy — APPROXIMATE.
+
+ИСХОДЫ (в правила входа не идут):
+  o_exitTm_* — цена через T = 5/15/30/60 мин: mc, блок (slot) и время (ts) последней сделки, возраст (age_s),
+    сделок за 30 с до точки (n30), площадка (pool). o_entryH[_slow]_* — то же для входа через 0.86 с (2.37 с).
+  net_H — ГЛАВНЫЙ итог для гипотез с решением на H: вход через 0.86 с, выход через 15 мин после создания, $10.
+  net_H_slow (вход через 2.37 с), net_H_x60 (выход через 60 мин), net_H_1000 ($1000) — вторичные (пре-регистрация).
+  net_H_ps_approx — exploratory: выход уже на PumpSwap по приближённой формуле (пул ≥ 85 SOL); в главный итог не идёт.
+  why_* — почему итог пустой: not_eligible, no_price, pool_mismatch (PumpSwap — формула кривой неприменима),
+    stale_after_capture (после 30 мин цене больше 60 с), exceeds_curve ($1000 не влезает в кривую), no_sol_price.
+
+ЭВРИСТИКИ: INITIAL_MC = 27.96 SOL — константы кривой pump.fun (30 SOL / 1.073 млрд); FRESH_MC = 45 SOL — до первой
+  видимой сделки куплено не больше ~8 SOL: покупка дева + бандлы обычно 0.5–6 SOL; 35 (≈3.6 SOL) отрезало бы
+  крупные запуски, 60 (≈14 SOL) пускало бы монеты, увиденные через минуты. Влияет только на когорту first_seen.
+ВРЕМЯ: часы — блоки (0.2151 с — среднее, отдельные блоки бывают длиннее); ts сделок — целые секунды блока.
 """
 
 
@@ -402,18 +549,23 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
     cols = columns()
     w = GzCsv(folder, f"market_coins_{d:%Y%m%d}", cols, PART_BYTES)
     n_rows = 0
-    by_class: dict[str, int] = defaultdict(int)
+    tot: Counter[str] = Counter()
     async with db.p.acquire() as con, con.transaction(readonly=True, isolation="repeatable_read"):
-        coins, n_first = await load_day(con, day0, day1, limit)
+        sol_usd = float(((await con.fetchval("SELECT value FROM kv WHERE key = 'sol_usd'")) or {}).get("price")
+                        or 0) or None
+        coins = await load_day(con, day0, day1, limit)
         mints = list(coins)
-        progress(f"{d}: монет {len(mints)} (из них без события создания {len(mints) - sum(1 for v in coins.values() if v)})")
+        progress(f"{d}: монет {len(mints)}")
         for k in range(0, len(mints), BATCH):
             part = mints[k:k + BATCH]
             rows = await load_rows(con, part, day0 - timedelta(seconds=10), day1 + timedelta(seconds=WINDOW_S))
             for m in part:
-                r = coin_row(m, rows.get(m, []), coins[m])
+                r = coin_row(m, rows.get(m, []), coins[m], sol_usd)
                 n_rows += r["q_rows_total"]
-                by_class[r["data_class"]] += 1
+                tot[r["data_class"]] += 1
+                tot["dupes_exact"] += r["q_dupes_exact"]
+                tot["dupes_approx"] += r["q_dupes_approx"]
+                tot["collision"] += r["q_collision_risk"]
                 w.write([fmt(r.get(c)) for c in cols])
             if (k // BATCH) % 10 == 0:
                 progress(f"{d}: монет {min(k + BATCH, len(mints))} из {len(mints)}, сделок {n_rows}")
@@ -423,9 +575,11 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
     files = [os.path.join(folder, "README.txt"), *w.files]
     size = sum(os.path.getsize(p) for p in files)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    summary = (f"🧭 Рынок {d:%d.%m}: монет {len(mints)} (полные {by_class['full']}, частичные {by_class['partial']}, "
-               f"без начала {by_class['no_start']}) · сделок прочитано {n_rows} · {size / 1e6:.1f} МБ · "
-               f"{time.monotonic() - t_start:.0f} с, память до {rss:.0f} МБ · logs/marketcoins/{d}/")
+    summary = (f"🧭 Рынок {d:%d.%m}: монет {len(mints)} · full {tot['full']}, с пробелами {tot['confirmed_gaps']}, "
+               f"first_seen {tot['partial']}, без начала {tot['no_start']} · сделок {n_rows} · дубли точно "
+               f"{tot['dupes_exact']}, приближённо {tot['dupes_approx']}, риск склейки {tot['collision']} · "
+               f"{size / 1e6:.1f} МБ · {time.monotonic() - t_start:.0f} с, память до {rss:.0f} МБ · "
+               f"logs/marketcoins/{d}/")
     if send and env is not None:
         await _send(db, env, files, summary, progress)
     return summary
