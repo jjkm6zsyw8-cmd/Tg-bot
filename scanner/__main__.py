@@ -39,14 +39,17 @@ def setup_logging(level: str, name: str) -> None:
 # разовые команды (run_tool): новая команда — и сюда, иначе «неизвестная команда» (tests/test_cli.py)
 TOOLS = ("recluster", "history", "verify", "real-check", "real-export", "lookalike", "dune-scout", "cobuyers",
          "patterns", "dips", "whynot", "migration", "research", "copycheck", "jupcheck", "trendfeat", "hunt", "ppcost",
-         "datacheck", "pdcheck", "shadowwhy")
+         "datacheck", "pdcheck", "shadowwhy", "exitdata")
+# 01.12 (Фаза 2): команды только для чтения — без обновления схемы при запуске (в нём есть UPDATE)
+READ_ONLY_TOOLS = ("exitdata",)
 
 
 async def main(cmd: str) -> None:
     env = load_env()
     settings = Settings(YamlConfig(env.config_path))
     db = await Database(env.database_url).connect(max_size=20 if cmd in ("analytics", "all") else 10)
-    await db.migrate()
+    if cmd not in READ_ONLY_TOOLS:
+        await db.migrate()
     if cmd == "migrate":
         await db.close()
         return
@@ -350,6 +353,17 @@ async def run_tool(cmd: str, db: Database) -> None:
         sw_cfg = Settings(YamlConfig(load_env().config_path), await db.get_overrides()).effective()
         text = await shadow_why_text(db, sw_cfg, float(args[args.index("--hours") + 1]) if "--hours" in args else 24.0)
         print(re.sub(r"<[^>]+>", "", text))
+    elif cmd == "exitdata":
+        # 01.12 (Фаза 2): выгрузка для исследования выходов, только чтение: python -m scanner exitdata [--days 10]
+        # [--no-send] — позиции, пробы, заявки, пропуски, путь цены монет позиций; файлы в Telegram (тема «Система»)
+        from .config import Settings, YamlConfig, load_env
+        from .real.exitdata import run as exitdata_run
+        ed_env = load_env()
+        ed_cfg = Settings(YamlConfig(ed_env.config_path), await db.get_overrides()).effective()
+        print(await exitdata_run(db, ed_env, ed_cfg,
+                                 days=float(args[args.index("--days") + 1]) if "--days" in args else 10.0,
+                                 send="--no-send" not in args,
+                                 progress=lambda m: print(m, file=sys.stderr, flush=True)))
     elif cmd == "ppcost":
         # 27.11: сколько PumpPortal стоил в SOL по дням: python -m scanner ppcost [--days 30]
         from .analytics.datacheck import pp_cost_text
