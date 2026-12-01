@@ -4,17 +4,24 @@
 ТОЛЬКО ЧТЕНИЕ БАЗЫ: одна транзакция READ ONLY (Postgres сам отклонит любую запись), обновление схемы при запуске
 пропускается (__main__.READ_ONLY_TOOLS). Торговлю, настройки, кошельки и ключи не трогает: модуль не импортирует
 исполнитель и не читает real_wallets / .env-ключи. Побочные действия (все): папка logs/marketcoins/<сутки>/, в ней
-CSV-части и README.txt; сообщение-итог и файлы в Telegram (тема «Система») через токен бота; чтение kv `topics` и
-`sol_usd`. Части файла по ≤ 20 МБ (столько проходит пересылкой в чат).
+CSV-части, README.txt и quality_<сутки>.txt (отчёт о качестве и смещении); сообщение-итог и файлы в Telegram (тема
+«Система») через токен бота; чтение kv `topics` и `sol_usd`. Части файла по ≤ 20 МБ (столько проходит пересылкой в чат).
 
 Таблицы: tokens (событие создания), trades (основной поток: сделки новых монет 30 мин — pumpdata, пока молчит
 PumpPortal, — и слежка Helius), market_trades (поток pumpdata по всему рынку: от 0.2 SOL и все сделки «горячих» монет).
 
+ДЕНЬГИ — В SOL: ставка 0.14 SOL (= ставка тени бота real_shadow_stake_sol), проверка размера — 14 SOL. Истории курса
+SOL/USD в базе нет (kv `sol_usd` — только текущий курс), поэтому итоги от доллара не зависят; курс на момент выгрузки
+выводится только справочно и помечен как приблизительный.
+
 ПОЛНОТА НЕ ГАРАНТИРОВАНА АРХИТЕКТУРОЙ (ingest/receiver.py): сделки pumpdata идут в основной поток только пока
 PumpPortal молчит 10 мин (pd_route → pp_silent), не для монет и кошельков слежки Helius, очереди при переполнении
-отбрасывают (receiver.queue, pumpdata MAX_QUEUE), при обрыве потока сделки теряются. Поэтому полнота ИЗМЕРЯЕТСЯ:
-каждая сделка от 0.2 SOL из market_trades за первые 30 мин должна найтись и в trades (тот же поток, все размеры);
-доля найденных — q_capture_30m. analysis_eligible = подтверждённое создание И q_capture_30m ≥ 0.98.
+отбрасывают (receiver.queue, pumpdata MAX_QUEUE), при обрыве потока сделки теряются. Поэтому полнота ИЗМЕРЯЕТСЯ двумя
+способами: q_capture_30m — по самой монете (доля её сделок от 0.2 SOL первых 30 мин из market_trades, найденных в
+trades; нет таких сделок — None, 100% НЕ подставляется) и q_stream_capture_30m — по потоку в окне монеты (то же по
+ДРУГИМ монетам в те же 30 мин; от судьбы самой монеты не зависит). analysis_eligible = подтверждённое создание И
+полнота потока в окне ≥ 0.98 И (полнота монеты не измерена ИЛИ ≥ 0.98). Требовать измеренную полноту у каждой монеты
+нельзя: её нет ровно у монет без сделок от 0.2 SOL за 30 мин — то есть у умерших; выкинуть их = завысить итог.
 
 Признаки (c_*, fH_*) считаются функциями creation() / features() ТОЛЬКО по сделкам с блоком ≤ блока горизонта —
 срез делается до вызова, внутри проверяется assert. Исходы (o_*, net_*) — outcomes(); в правила входа не идут.
@@ -53,12 +60,15 @@ SNIPER_SLOTS = 5
 SMALL_SOL = 0.2
 SUPPLY = 1_000_000_000.0
 CAPTURE_MIN = 0.98                        # доля сделок от 0.2 SOL первых 30 мин, найденных в основном потоке
-STALE_S = 60                              # вне окна полного захвата цена годна, если сделке не больше 60 с
+CAPTURE_FIX = 0.90                        # средняя полнота ниже — сначала чинить сбор, гипотезы не считать
+STREAM_MIN_ROWS = 20                      # полнота потока в окне монеты считается, если в окне ≥ 20 чужих сделок
+STALE_S = 60                             # вне окна полного захвата цена годна, если сделке не больше 60 с
 CURVE_DONE_SOL = 85.0                     # кривая закрывается при ~85 SOL настоящих — дальше PumpSwap
 POOL_SOL_MIN = 85.0                       # PumpSwap: SOL в пуле при миграции (нижняя граница, для оценки)
 FEE_BPS = 125                             # комиссия кривой: 0.95% + 0.30% (real/pump.py FEE_BPS)
 TX_SOL = 0.0003 + 0.00001 + 0.000005      # на ОДНУ транзакцию: приоритет + чаевые + подпись (executor.fees_sol)
-STAKES_USD = (10.0, 1000.0)
+STAKE_MAIN_SOL = 0.14                     # ставка тени бота (real_shadow_stake_sol); ≈ $10 при курсе 26.11–01.12
+STAKE_BIG_SOL = 14.0                      # проверка размера: ≈ $1000 при том же курсе
 BATCH = 300
 PART_BYTES = 20_000_000
 
@@ -142,9 +152,43 @@ def upto(rows: list[Tr], slot: int) -> list[Tr]:
     return rows[:lo]
 
 
-def start(rows: list[Tr], tok_row: dict[str, Any] | None, seen_m: list[tuple[int, bool]]) -> dict[str, Any]:
-    """Начало монеты и качество данных. Когорта и признаки начала — по первым блокам; качество захвата
-    (q_capture_30m) — по 30 мин и потому только фильтр данных, не признак."""
+class StreamCapture:
+    """Полнота основного потока по минутам: сделки от 0.2 SOL (поток всего рынка) монет с событием создания в их первые
+    30 мин — сколько их и сколько нашлось в основном потоке (тот же блок, кошелёк, сторона). Окно монеты — 30 мин от её
+    создания; её собственные сделки из окна вычитаются, чтобы мера не зависела от судьбы самой монеты."""
+
+    def __init__(self, minutes: dict[int, tuple[int, int]]) -> None:
+        self.minutes = minutes                           # минута эпохи → (сделок, найдено)
+
+    def window(self, created_ts: float, own_n: int = 0, own_hit: int = 0) -> tuple[float | None, int]:
+        k0 = int(created_ts // 60)
+        n = hit = 0
+        for k in range(k0, k0 + FULL_WINDOW_S // 60 + 1):
+            a, b = self.minutes.get(k, (0, 0))
+            n, hit = n + a, hit + b
+        n, hit = max(0, n - own_n), max(0, hit - own_hit)
+        return (min(1.0, hit / n) if n >= STREAM_MIN_ROWS else None), n
+
+    def hours(self, day0: datetime) -> list[tuple[int, int, int, int, int]]:
+        """По часам суток: сделок, найдено, минут с данными, из них минут с полнотой < 98%."""
+        out = []
+        base = int(day0.timestamp() // 60)
+        for h in range(24):
+            n = hit = mins = bad = 0
+            for k in range(base + h * 60, base + h * 60 + 60):
+                a, b = self.minutes.get(k, (0, 0))
+                n, hit = n + a, hit + b
+                if a >= 5:
+                    mins += 1
+                    bad += b / a < CAPTURE_MIN
+            out.append((h, n, hit, mins, bad))
+        return out
+
+
+def start(rows: list[Tr], tok_row: dict[str, Any] | None, seen_m: list[tuple[int, bool]],
+          stream: StreamCapture | None = None) -> dict[str, Any]:
+    """Начало монеты и качество данных. Когорта и признаки начала — по первым блокам; полнота (q_capture_30m,
+    q_stream_capture_30m) — по 30 мин и потому только фильтр данных, не признак."""
     s0, src = None, ""
     if tok_row and tok_row.get("created_slot"):
         s0, src = int(tok_row["created_slot"]), "tokens"
@@ -163,12 +207,27 @@ def start(rows: list[Tr], tok_row: dict[str, Any] | None, seen_m: list[tuple[int
     full_end = slot_at(s0, FULL_WINDOW_S) if s0 is not None else -1
     m30 = [ok for sl, ok in seen_m if sl <= full_end]
     t30 = sum(1 for r in upto(rows, full_end) if r.src == "t") if s0 is not None else 0
-    capture = (sum(m30) / len(m30)) if m30 else (1.0 if t30 else None)
-    eligible = bool(cohort == "confirmed" and capture is not None and capture >= CAPTURE_MIN and t30 > 0)
+    capture = (sum(m30) / len(m30)) if m30 else None     # нет сделок от 0.2 SOL — не измерить; 100% не подставляем
+    created = tok_row["created_at"].timestamp() if src == "tokens" and tok_row.get("created_at") else None
+    s_cap, s_n = (stream.window(created, len(m30), sum(m30)) if stream is not None and created is not None
+                  else (None, 0))
+    if cohort != "confirmed":
+        why = "not_confirmed"
+    elif s_cap is None:
+        why = "stream_unmeasured"                        # в окне монеты мало чужих сделок — поток не проверить
+    elif s_cap < CAPTURE_MIN:
+        why = "stream_low"                               # поток в эти 30 мин терял сделки
+    elif capture is not None and capture < CAPTURE_MIN:
+        why = "capture_low"                              # у самой монеты пропуски (слежка, очередь)
+    else:
+        why = None
+    eligible = why is None
     cls = "full" if eligible else {"confirmed": "confirmed_gaps", "first_seen": "partial"}.get(cohort, "no_start")
     return {"s0": s0, "creation_source": src, "cohort": cohort, "observed": observed, "dev": dev,
-            "dev_source": dev_src, "data_class": cls, "analysis_eligible": eligible,
-            "q_capture_30m": capture, "q_m_rows_30m": len(m30), "q_t_rows_30m": t30,
+            "dev_source": dev_src, "data_class": cls, "analysis_eligible": eligible, "q_exclude_reason": why,
+            "q_capture_30m": capture, "q_capture_basis": "measured" if m30 else "unmeasured",
+            "q_m_rows_30m": len(m30), "q_m_hit_30m": sum(m30), "q_stream_capture_30m": s_cap,
+            "q_stream_rows_30m": s_n, "q_t_rows_30m": t30,
             "q_feed_5m": any(r.src == "t" for r in early), "q_rows_5m": len(early),
             "q_small_trades_5m": sum(1 for r in early if r.sol < SMALL_SOL)}
 
@@ -324,9 +383,8 @@ def entry_impact(entry_mc: float, stake_sol: float) -> tuple[float | None, str |
     return (net_in / tok * SUPPLY) / entry_mc - 1 if tok > 0 else None, None
 
 
-def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None, sol_usd: float | None
-             ) -> dict[str, Any]:
-    """Исходы: цены после создания и после каждого входа, итоги после издержек. В признаки не идут."""
+def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None) -> dict[str, Any]:
+    """Исходы: цены после создания и после каждого входа, итоги после издержек (ставки в SOL). В признаки не идут."""
     s0, ok = st["s0"], st["analysis_eligible"]
     out: dict[str, Any] = {}
     win = [r for r in upto(rows, slot_at(s0, 3600)) if r.mc > 0]
@@ -351,8 +409,7 @@ def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None,
         d = (mig_at - tok_row["created_at"]).total_seconds()
         t_mig = d if d <= 3600 else None
     out["o_migrated_60m"], out["o_t_migrate_s"] = t_mig is not None, t_mig
-    stakes = {usd: (usd / sol_usd if sol_usd else None) for usd in STAKES_USD}
-    out["sol_usd"], out["stake_sol_10"], out["stake_sol_1000"] = sol_usd, stakes[10.0], stakes[1000.0]
+    out["stake_sol_main"], out["stake_sol_big"] = STAKE_MAIN_SOL, STAKE_BIG_SOL
     s_main, s_sec = slot_at(s0, EXIT_MAIN_MIN * 60), slot_at(s0, EXIT_SEC_MIN * 60)
     x_main, x_sec = exits[EXIT_MAIN_MIN], exits[EXIT_SEC_MIN]
     for h in HORIZONS_S:
@@ -367,11 +424,9 @@ def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None,
         out[f"o_max_after_{h}"] = max(after) if after else None
         out[f"o_min_after_{h}"] = min(after) if after else None
 
-        def net(entry: tuple[dict[str, Any], int], ex: dict[str, Any], ex_slot: int, stake: float | None
-                ) -> tuple[float | None, str | None]:
-            if stake is None:
-                return None, "no_sol_price"
-            why = price_ok(entry[0], entry[1], s0, ok) or price_ok(ex, ex_slot, s0, ok)
+        def net(entry: tuple[dict[str, Any], int], ex: dict[str, Any], ex_slot: int, stake: float,
+                eligible: bool = ok) -> tuple[float | None, str | None]:
+            why = price_ok(entry[0], entry[1], s0, eligible) or price_ok(ex, ex_slot, s0, eligible)
             if why:
                 return None, why
             if ex_slot <= entry[1]:
@@ -379,35 +434,35 @@ def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None,
             r = realistic_return(entry[0]["mc"], ex["mc"], stake)
             return (r, None) if r is not None else (None, "no_price")
 
-        p10 = stakes[10.0]
-        out[f"net_{h}"], out[f"why_{h}"] = net(entries[""], x_main, s_main, p10)
-        out[f"net_{h}_slow"], out[f"why_{h}_slow"] = net(entries["_slow"], x_main, s_main, p10)
-        out[f"net_{h}_x60"], out[f"why_{h}_x60"] = net(entries[""], x_sec, s_sec, p10)
-        n1000, w1000 = net(entries[""], x_main, s_main, stakes[1000.0])
-        imp, why_imp = (entry_impact(entries[""][0]["mc"], stakes[1000.0])
-                        if stakes[1000.0] and entries[""][0]["mc"] and entries[""][0]["pool"] == "pump"
-                        else (None, None))
-        out[f"net_{h}_1000"], out[f"why_{h}_1000"] = (None, why_imp) if why_imp else (n1000, w1000)
-        out[f"impact_{h}_1000"] = imp
+        out[f"net_{h}"], out[f"why_{h}"] = net(entries[""], x_main, s_main, STAKE_MAIN_SOL)
+        out[f"net_{h}_slow"], out[f"why_{h}_slow"] = net(entries["_slow"], x_main, s_main, STAKE_MAIN_SOL)
+        out[f"net_{h}_x60"], out[f"why_{h}_x60"] = net(entries[""], x_sec, s_sec, STAKE_MAIN_SOL)
+        nb, wb = net(entries[""], x_main, s_main, STAKE_BIG_SOL)
+        imp, why_imp = (entry_impact(entries[""][0]["mc"], STAKE_BIG_SOL)
+                        if entries[""][0]["mc"] and entries[""][0]["pool"] == "pump" else (None, None))
+        out[f"net_{h}_big"], out[f"why_{h}_big"] = (None, why_imp) if why_imp else (nb, wb)
+        out[f"impact_{h}_big"] = imp
+        # только для проверки смещения: тот же итог без фильтра допуска (правила цены те же); у недопущенных — оценка
+        out[f"net_{h}_raw"], out[f"why_{h}_raw"] = net(entries[""], x_main, s_main, STAKE_MAIN_SOL, eligible=True)
         # exploratory: выход уже на PumpSwap — оценка, в главный итог не идёт
         ps = None
-        if (ok and p10 and entries[""][0]["mc"] and entries[""][0]["pool"] == "pump" and x_main["mc"]
-                and x_main["pool"] != "pump"):
-            ps = pumpswap_return(entries[""][0]["mc"], x_main["mc"], p10)
+        if ok and entries[""][0]["mc"] and entries[""][0]["pool"] == "pump" and x_main["mc"] and x_main["pool"] != "pump":
+            ps = pumpswap_return(entries[""][0]["mc"], x_main["mc"], STAKE_MAIN_SOL)
         out[f"net_{h}_ps_approx"] = ps
     out["o_rows_after_30m"] = sum(1 for r in win if r.slot > slot_at(s0, FULL_WINDOW_S))
     return out
 
 
-def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, sol_usd: float | None = None
+def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, stream: StreamCapture | None = None
              ) -> dict[str, Any]:
     rows, dd, seen_m = dedupe(rows)
-    st = start(rows, tok_row, seen_m)
+    st = start(rows, tok_row, seen_m, stream)
     row: dict[str, Any] = {"mint": mint, "creation_ts": None, "creation_slot": st["s0"],
                            "creation_source": st["creation_source"], "cohort": st["cohort"],
                            "data_class": st["data_class"], "analysis_eligible": st["analysis_eligible"],
-                           "dev": st["dev"], "dev_source": st["dev_source"]}
-    for k in ("q_capture_30m", "q_m_rows_30m", "q_t_rows_30m", "q_feed_5m", "q_rows_5m", "q_small_trades_5m"):
+                           "q_exclude_reason": st["q_exclude_reason"], "dev": st["dev"], "dev_source": st["dev_source"]}
+    for k in ("q_capture_30m", "q_capture_basis", "q_m_rows_30m", "q_m_hit_30m", "q_stream_capture_30m",
+              "q_stream_rows_30m", "q_t_rows_30m", "q_feed_5m", "q_rows_5m", "q_small_trades_5m"):
         row[k] = st[k]
     row.update(q_rows_total=len(rows), q_dupes_exact=dd["exact"], q_dupes_approx=dd["approx"],
                q_collision_risk=dd["collision"])
@@ -424,15 +479,14 @@ def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, sol_usd:
     row.update(creation(rows, st, bundle, snipers))
     for h in HORIZONS_S:
         row.update(features(upto(rows, slot_at(st["s0"], h)), h, st, bundle, snipers))   # срез ДО вызова
-    row.update(outcomes(rows, st, tok_row, sol_usd))
+    row.update(outcomes(rows, st, tok_row))
     return row
 
 
 def columns() -> list[str]:
     """Порядок колонок — по полной строке синтетической монеты (у монет без начала часть колонок пустая)."""
     tok = {"created_slot": 100, "deployer": "D", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
-    return list(coin_row("X", [Tr(100, 0.0, "D", True, 1.0, 1e7, 30.0, "pump", "t", "pd:100:0:0")], tok,
-                         73.6).keys())
+    return list(coin_row("X", [Tr(100, 0.0, "D", True, 1.0, 1e7, 30.0, "pump", "t", "pd:100:0:0")], tok).keys())
 
 
 def fmt(v: Any) -> str:
@@ -492,15 +546,186 @@ async def load_rows(con: Any, mints: list[str], since: datetime, until: datetime
     return out
 
 
+async def load_stream(con: Any, day0: datetime, day1: datetime) -> StreamCapture:
+    """Полнота основного потока по минутам (для окна каждой монеты): сделки от 0.2 SOL монет с событием создания
+    (рождены с day0 − 30 мин до day1) в их первые 30 мин и нашлась ли такая сделка в trades — тот же блок, кошелёк,
+    сторона (±2 с по времени, чтобы искать по индексу mint, ts). Считает база, наружу — по строке на минуту."""
+    rows = await con.fetch(
+        """SELECT floor(extract(epoch FROM m.ts) / 60)::bigint AS minute, count(*) AS n,
+                  sum(CASE WHEN EXISTS (SELECT 1 FROM trades t WHERE t.mint = m.mint
+                                          AND t.ts >= m.ts - interval '2 seconds' AND t.ts <= m.ts + interval '2 seconds'
+                                          AND t.slot = m.slot AND t.trader = m.trader AND t.is_buy = m.is_buy)
+                           THEN 1 ELSE 0 END) AS hit
+           FROM market_trades m JOIN tokens k ON k.mint = m.mint
+           WHERE k.created_at >= $1 AND k.created_at < $2 AND m.ts >= $1
+             AND m.ts >= k.created_at - interval '2 seconds' AND m.ts < k.created_at + interval '30 minutes'
+           GROUP BY 1""", day0 - timedelta(seconds=FULL_WINDOW_S), day1)
+    return StreamCapture({int(r["minute"]): (int(r["n"]), int(r["hit"])) for r in rows})
+
+
+def _mean_median(v: list[float]) -> tuple[float, float]:
+    s = sorted(v)
+    n = len(s)
+    return sum(s) / n, (s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2)
+
+
+class Quality:
+    """Отчёт о качестве данных за сутки: допуск и причины, полнота (100% не подставляется), почему пусты итоги,
+    pool_mismatch и проверка смещения: допущенные против недопущенных по net_30_raw / net_60_raw."""
+    GROUPS = (("ok", "Допущены — все"), ("ok_measured", "  полнота монеты измерена"),
+              ("ok_unmeasured", "  без сделок ≥ 0.2 SOL (судим по потоку в окне)"),
+              ("ex", "Не допущены (создание подтверждено) — все"), ("ex_capture_low", "  capture_low"),
+              ("ex_stream_low", "  stream_low"), ("ex_stream_unmeasured", "  stream_unmeasured"),
+              ("ex_first_seen", "first_seen (создание не подтверждено, часы от первой сделки)"),
+              ("ex_unknown", "unknown (начала нет, часы от первой видимой сделки)"))
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.by: Counter[str] = Counter()
+        self.cap: list[float] = []
+        self.cap_none = 0
+        self.m_n = self.m_hit = 0
+        self.why30: Counter[str] = Counter()
+        self.why30_raw: Counter[str] = Counter()
+        self.pool_mismatch = 0
+        self.size: Counter[str] = Counter()
+        self.vals: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+
+    @staticmethod
+    def group(r: dict[str, Any]) -> list[str]:
+        if r["analysis_eligible"]:
+            return ["ok", "ok_measured" if r["q_capture_basis"] == "measured" else "ok_unmeasured"]
+        why = r["q_exclude_reason"]
+        return [f"ex_{r['cohort']}"] if why == "not_confirmed" else ["ex", f"ex_{why}"]
+
+    def add(self, r: dict[str, Any]) -> None:
+        self.n += 1
+        self.by["cohort:" + r["cohort"]] += 1
+        self.by["class:" + r["data_class"]] += 1
+        self.by["why:" + (r["q_exclude_reason"] or "admitted")] += 1
+        if r["cohort"] == "confirmed":        # монеты без события создания основной поток и не пишет — не в счёт
+            if r["q_capture_30m"] is None:
+                self.cap_none += 1
+            else:
+                self.cap.append(r["q_capture_30m"])
+            self.m_n += r["q_m_rows_30m"]
+            self.m_hit += r["q_m_hit_30m"]
+        no_start = r["creation_slot"] is None
+        self.why30["ok" if r.get("net_30") is not None else ("no_start" if no_start else r.get("why_30"))] += 1
+        self.why30_raw["ok" if r.get("net_30_raw") is not None else ("no_start" if no_start else r.get("why_30_raw"))
+                       ] += 1
+        self.pool_mismatch += sum(1 for h in HORIZONS_S if r.get(f"why_{h}") == "pool_mismatch")
+        for g in self.group(r):
+            self.size[g] += 1
+            for k in ("net_30_raw", "net_60_raw", "o_reach_100_from_create"):
+                self.vals[g][k].append(r.get(k))
+
+    def _line(self, g: str, label: str) -> str:
+        n = self.size[g]
+        if not n:
+            return f"{label}: монет 0"
+        parts = [f"{label}: монет {n}"]
+        for k in ("net_30_raw", "net_60_raw"):
+            v = [x for x in self.vals[g][k] if x is not None]
+            name = k.replace("_raw", "")
+            if not v:
+                parts.append(f"{name}: валидных 0 из {n} — сравнение невозможно")
+                continue
+            mean, med = _mean_median(v)
+            parts.append(f"{name}: валидных {len(v)} (пусто {1 - len(v) / n:.0%}), среднее {mean:+.1%} "
+                         f"({mean * STAKE_MAIN_SOL:+.4f} SOL на сделку), медиана {med:+.1%}")
+        reach = [x for x in self.vals[g]["o_reach_100_from_create"] if x is not None]
+        if reach:
+            parts.append(f"пик ≥ +100% за час: {sum(reach) / len(reach):.1%} (из {len(reach)})")
+        return " · ".join(parts)
+
+    def capture_mean(self) -> float | None:
+        return sum(self.cap) / len(self.cap) if self.cap else None
+
+    def verdict(self) -> str:
+        a = [x for x in self.vals["ok"]["net_30_raw"] if x is not None]
+        b = [x for x in self.vals["ex"]["net_30_raw"] if x is not None]
+        if not b:
+            return ("Сравнение допущенных и недопущенных по net_30 НЕВОЗМОЖНО: у недопущенных (создание подтверждено) "
+                    f"нет валидных net_30_raw (монет {self.size['ex']}).")
+        if not a:
+            return "Сравнение по net_30 НЕВОЗМОЖНО: у допущенных нет валидных значений."
+        (ma, da), (mb, db) = _mean_median(a), _mean_median(b)
+        return (f"net_30: допущенные − недопущенные = {(ma - mb) * 100:+.1f} п.п. по среднему, {(da - db) * 100:+.1f} "
+                f"п.п. по медиане (валидных {len(a)} и {len(b)}). Большая разница — признак смещения от фильтра.")
+
+    def headline(self) -> str:
+        adm = self.by["why:admitted"]
+        cm = self.capture_mean()
+        return (f"допущено {adm} из {self.n} · полнота монеты: средняя "
+                f"{'—' if cm is None else f'{cm:.3f}'} (измерена {len(self.cap)}, не измерима {self.cap_none}), "
+                f"сделок ≥0.2 SOL найдено {self.m_hit} из {self.m_n} · {self.verdict()}")
+
+    def text(self, d: date, sol_usd: float | None, stream: StreamCapture, day0: datetime) -> str:
+        n, by = self.n, self.by
+        adm = by["why:admitted"]
+        out = [f"Качество данных marketcoins за {d:%d.%m.%Y} (сутки UTC). Только чтение базы.", "",
+               f"Монет всего: {n}",
+               f"  когорты: confirmed {by['cohort:confirmed']}, first_seen {by['cohort:first_seen']}, "
+               f"unknown {by['cohort:unknown']}",
+               f"  классы: full {by['class:full']}, confirmed_gaps {by['class:confirmed_gaps']}, "
+               f"partial {by['class:partial']}, no_start {by['class:no_start']}",
+               f"Допущено к анализу (analysis_eligible): {adm} ({adm / n:.1%})" if n else "Допущено: 0",
+               f"Не допущено: {n - adm} — not_confirmed {by['why:not_confirmed']}, stream_unmeasured "
+               f"{by['why:stream_unmeasured']}, stream_low {by['why:stream_low']}, capture_low {by['why:capture_low']}",
+               "", "ПОЛНОТА МОНЕТЫ q_capture_30m (доля её сделок ≥ 0.2 SOL первых 30 мин, найденных в основном потоке; "
+               "только монеты с событием создания — остальные основной поток не пишет)"]
+        if self.cap:
+            s = sorted(self.cap)
+            mean, med = _mean_median(s)
+            bucket = Counter("1.00" if c >= 1 else "0.98–1" if c >= CAPTURE_MIN else "0.90–0.98" if c >= CAPTURE_FIX
+                             else "0.50–0.90" if c >= 0.5 else "< 0.50" for c in s)
+            out += [f"  измерена у {len(s)}: среднее {mean:.3f}, медиана {med:.3f}, P10 {s[len(s) // 10]:.3f}, "
+                    f"минимум {s[0]:.3f}",
+                    "  корзины: " + ", ".join(f"{k} — {bucket[k]}" for k in ("1.00", "0.98–1", "0.90–0.98",
+                                                                           "0.50–0.90", "< 0.50"))]
+            if mean < CAPTURE_FIX:
+                out.append(f"  ⚠ средняя полнота ниже {CAPTURE_FIX} — сначала чинить сбор, гипотезы не считать")
+        else:
+            out.append("  измеренных нет")
+        out += [f"  не измерима (нет сделок ≥ 0.2 SOL за 30 мин): {self.cap_none} — 100% НЕ подставляется; такие монеты "
+                "допускаются только при полноте потока в их окне ≥ 0.98",
+                f"  все их сделки ≥ 0.2 SOL: найдено {self.m_hit} из {self.m_n}"
+                + (f" ({self.m_hit / self.m_n:.2%})" if self.m_n else ""),
+                "", "ПОЛНОТА ПОТОКА ПО ЧАСАМ (по всем монетам с событием создания, их первые 30 мин; монета судится по "
+                "своему 30-мин окну без своих сделок)"]
+        for h, sn, hit, mins, bad in stream.hours(day0):
+            out.append(f"  {h:02d}:00  сделок {sn:6d}  найдено {hit / sn:7.2%}  минут < 98%: {bad} из {mins}"
+                       if sn else f"  {h:02d}:00  данных нет")
+        out += ["", "ПОЧЕМУ ПУСТ ГЛАВНЫЙ ИТОГ net_30 (решение на 30 с, вход +0.86 с, выход через 15 мин, 0.14 SOL):",
+                "  " + ", ".join(f"{k} {v}" for k, v in self.why30.most_common()),
+                "  без фильтра допуска (net_30_raw): " + ", ".join(f"{k} {v}" for k, v in self.why30_raw.most_common()),
+                f"  pool_mismatch (выход уже на PumpSwap) во всех главных итогах net_30/60/120/300: {self.pool_mismatch}",
+                "", "ПРОВЕРКА СМЕЩЕНИЯ: допущенные против недопущенных (net_H_raw — тот же итог без фильтра допуска, "
+                "правила цены те же; у недопущенных цена может быть неточной из-за пропусков — это оценка)"]
+        out += ["  " + self._line(g, label) for g, label in self.GROUPS]
+        out += ["  " + self.verdict(), "",
+                f"ДЕНЬГИ: все итоги — в долях ставки и в SOL. Ставка {STAKE_MAIN_SOL} SOL (как у тени бота), проверка "
+                f"размера {STAKE_BIG_SOL:g} SOL. Истории курса SOL/USD в базе нет: "
+                + (f"курс на момент выгрузки {sol_usd:.2f} $/SOL — НЕ исторический, только справочно "
+                   f"(0.14 SOL ≈ ${STAKE_MAIN_SOL * sol_usd:.2f}); для выводов о доходности не используется."
+                   if sol_usd else "курса нет; итоги от него не зависят.")]
+        return "\n".join(out) + "\n"
+
+
 README = """Рынок pump.fun: одна строка на монету, рождённую в эти UTC-сутки (все монеты, включая умершие сразу).
 Разделитель «;», числа с точкой. Полное описание — в документе «Рынок: схема и пре-регистрация». Коротко:
 
 КОГОРТЫ И КАЧЕСТВО (не признаки):
   cohort: confirmed — событие создания в эти сутки; first_seen — первая сделка в эти сутки на кривой дешевле 45 SOL
     (создание не подтверждено, могла родиться раньше); unknown — начало не видно.
-  q_capture_30m — доля сделок от 0.2 SOL первых 30 мин (поток всего рынка), найденных и в основном потоке бота.
-    Полнота архитектурой НЕ гарантирована: её измеряет эта колонка.
-  analysis_eligible = cohort confirmed И q_capture_30m ≥ 0.98 И есть сделки основного потока. Гипотезы — только на них.
+  Полнота архитектурой НЕ гарантирована — её измеряют две колонки:
+  q_capture_30m — доля сделок монеты от 0.2 SOL первых 30 мин (поток всего рынка), найденных и в основном потоке бота.
+    Пусто, если таких сделок не было (q_capture_basis = unmeasured): 100% НЕ подставляется.
+  q_stream_capture_30m — то же по ДРУГИМ монетам в 30-минутном окне этой монеты (её сделки вычтены; нужно ≥ 20 сделок).
+  analysis_eligible = cohort confirmed И q_stream_capture_30m ≥ 0.98 И (q_capture_30m пусто ИЛИ ≥ 0.98).
+    Причина недопуска — q_exclude_reason: not_confirmed, stream_unmeasured, stream_low, capture_low.
+    Гипотезы — только на допущенных. Проверка смещения от фильтра — в quality_<сутки>.txt.
   data_class: full (= analysis_eligible), confirmed_gaps, partial (first_seen), no_start.
   q_dupes_exact / q_dupes_approx / q_collision_risk — дубли двух таблиц: точно (pd:блок:номер:сделка) и приближённо
     (блок, кошелёк, сторона, токены — для сделок слежки Helius / PumpPortal). collision — ключ не уникален: две
@@ -512,11 +737,15 @@ README = """Рынок pump.fun: одна строка на монету, рож
 ИСХОДЫ (в правила входа не идут):
   o_exitTm_* — цена через T = 5/15/30/60 мин: mc, блок (slot) и время (ts) последней сделки, возраст (age_s),
     сделок за 30 с до точки (n30), площадка (pool). o_entryH[_slow]_* — то же для входа через 0.86 с (2.37 с).
-  net_H — ГЛАВНЫЙ итог для гипотез с решением на H: вход через 0.86 с, выход через 15 мин после создания, $10.
-  net_H_slow (вход через 2.37 с), net_H_x60 (выход через 60 мин), net_H_1000 ($1000) — вторичные (пре-регистрация).
+  net_H — ГЛАВНЫЙ итог для гипотез с решением на H: вход через 0.86 с, выход через 15 мин после создания, ставка
+    0.14 SOL (как у тени бота). Доля ставки: −0.05 = −5% = −0.007 SOL. От курса доллара не зависит.
+  net_H_slow (вход через 2.37 с), net_H_x60 (выход через 60 мин), net_H_big (ставка 14 SOL, impact_H_big — наше
+    влияние на цену) — вторичные (пре-регистрация).
+  net_H_raw — тот же главный итог без фильтра допуска (правила цены те же): только для проверки смещения, не для гипотез.
   net_H_ps_approx — exploratory: выход уже на PumpSwap по приближённой формуле (пул ≥ 85 SOL); в главный итог не идёт.
   why_* — почему итог пустой: not_eligible, no_price, pool_mismatch (PumpSwap — формула кривой неприменима),
-    stale_after_capture (после 30 мин цене больше 60 с), exceeds_curve ($1000 не влезает в кривую), no_sol_price.
+    stale_after_capture (после 30 мин цене больше 60 с), exceeds_curve (14 SOL не влезает в кривую).
+  ДОЛЛАРЫ: истории курса SOL/USD в базе нет; курс на момент выгрузки — только справочно в quality_<сутки>.txt.
 
 ЭВРИСТИКИ: INITIAL_MC = 27.96 SOL — константы кривой pump.fun (30 SOL / 1.073 млрд); FRESH_MC = 45 SOL — до первой
   видимой сделки куплено не больше ~8 SOL: покупка дева + бандлы обычно 0.5–6 SOL; 35 (≈3.6 SOL) отрезало бы
@@ -550,9 +779,12 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
     w = GzCsv(folder, f"market_coins_{d:%Y%m%d}", cols, PART_BYTES)
     n_rows = 0
     tot: Counter[str] = Counter()
+    q = Quality()
     async with db.p.acquire() as con, con.transaction(readonly=True, isolation="repeatable_read"):
         sol_usd = float(((await con.fetchval("SELECT value FROM kv WHERE key = 'sol_usd'")) or {}).get("price")
-                        or 0) or None
+                        or 0) or None                     # только справочно: текущий курс, не исторический
+        stream = await load_stream(con, day0, day1)
+        progress(f"{d}: полнота потока по минутам — {len(stream.minutes)} мин, {time.monotonic() - t_start:.0f} с")
         coins = await load_day(con, day0, day1, limit)
         mints = list(coins)
         progress(f"{d}: монет {len(mints)}")
@@ -560,7 +792,8 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
             part = mints[k:k + BATCH]
             rows = await load_rows(con, part, day0 - timedelta(seconds=10), day1 + timedelta(seconds=WINDOW_S))
             for m in part:
-                r = coin_row(m, rows.get(m, []), coins[m], sol_usd)
+                r = coin_row(m, rows.get(m, []), coins[m], stream)
+                q.add(r)
                 n_rows += r["q_rows_total"]
                 tot[r["data_class"]] += 1
                 tot["dupes_exact"] += r["q_dupes_exact"]
@@ -572,13 +805,16 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
     w.close()
     with open(os.path.join(folder, "README.txt"), "w", encoding="utf-8") as f:
         f.write(README)
-    files = [os.path.join(folder, "README.txt"), *w.files]
+    quality = os.path.join(folder, f"quality_{d:%Y%m%d}.txt")
+    with open(quality, "w", encoding="utf-8") as f:
+        f.write(q.text(d, sol_usd, stream, day0))
+    files = [os.path.join(folder, "README.txt"), quality, *w.files]
     size = sum(os.path.getsize(p) for p in files)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     summary = (f"🧭 Рынок {d:%d.%m}: монет {len(mints)} · full {tot['full']}, с пробелами {tot['confirmed_gaps']}, "
                f"first_seen {tot['partial']}, без начала {tot['no_start']} · сделок {n_rows} · дубли точно "
                f"{tot['dupes_exact']}, приближённо {tot['dupes_approx']}, риск склейки {tot['collision']} · "
-               f"{size / 1e6:.1f} МБ · {time.monotonic() - t_start:.0f} с, память до {rss:.0f} МБ · "
+               f"{q.headline()} · {size / 1e6:.1f} МБ · {time.monotonic() - t_start:.0f} с, память до {rss:.0f} МБ · "
                f"logs/marketcoins/{d}/")
     if send and env is not None:
         await _send(db, env, files, summary, progress)
