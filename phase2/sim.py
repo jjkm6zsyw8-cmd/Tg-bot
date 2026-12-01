@@ -12,7 +12,8 @@ exec_slots блоков после решения по последней цен
 События, которые бот берёт не из цены:
   trader_sell — продажа трейдера сигнала; emergency — продажа кластера дева (в пути видны дев и купившие в блоке
   создания; связи по финансированию — нет); tiny_rebuy — мелкая докупка трейдера (≤ 0.06 SOL); manual / sell_all.
-Режим events="path" — события только из пути; events="record" — время событий берётся из записи бота.
+Режим events="path" — события только из пути; events="record" — время событий берётся из записи бота; events="both" —
+событие из записи бота плюс события из пути (нужно вариантам, которые держат дольше V0).
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ class Path:
     mc: list[float]
     end_s: float                                # до какого блока путь полный (окно выгрузки)
     cluster: set[int] = field(default_factory=set)
+    q: list[float] | None = None                # настоящих SOL в кривой / пуле (тики резервов), иначе NaN
 
     def mc_at(self, slot: float, default: float) -> float:
         """Цена после последней сделки в блоках ≤ slot."""
@@ -69,7 +71,7 @@ def tokens_of(stake_sol: float, entry_mc: float) -> float:
 
 
 def simulate(tr: Trade, path: Path, *, exec_slots: int = 5, events: str = "path", tiny: float = TINY_REBUY_SOL,
-             max_hold_cap: float | None = None) -> dict[str, Any] | None:
+             max_hold_cap: float | None = None, fail_p: float = 0.0, rng: Any = None) -> dict[str, Any] | None:
     """Итог одной позиции по схеме tr.scheme. None — путь не покрывает удержание."""
     sc = tr.scheme
     tok = tokens_of(tr.stake_sol, tr.entry_mc)
@@ -88,7 +90,7 @@ def simulate(tr: Trade, path: Path, *, exec_slots: int = 5, events: str = "path"
     last = tr.entry_mc
     jump: float | None = None
     rec = None
-    if events == "record" and tr.actual_reason in EVENT_REASONS and tr.closed is not None:
+    if events in ("record", "both") and tr.actual_reason in EVENT_REASONS and tr.closed is not None:
         rec = e + (tr.closed - tr.opened) / SLOT_S - exec_slots
     ci = 0
     parts = 0
@@ -108,7 +110,7 @@ def simulate(tr: Trade, path: Path, *, exec_slots: int = 5, events: str = "path"
         else:
             w, b, sol, pmc = path.w[i], path.b[i], path.sol[i], path.mc[i]
             i += 1
-            if events == "path":
+            if events in ("path", "both"):
                 if not b and w in path.cluster and not sc.get("ignore_emergency"):
                     reason = "emergency"
                 elif (tr.trader_w is not None and w == tr.trader_w and not b and not sc.get("ignore_trader_sell")
@@ -128,6 +130,12 @@ def simulate(tr: Trade, path: Path, *, exec_slots: int = 5, events: str = "path"
             continue
         why, share = d[0], float(d[1])
         sx = now + exec_slots
+        if fail_p > 0:                         # неудачная продажа: −подпись и приоритет, повтор через 2 с
+            for _ in range(6):
+                if rng.random() >= fail_p:
+                    break
+                pos.proceeds_sol -= 0.0003 + 0.000005
+                sx += 2.0 / SLOT_S
         if sx > path.end_s:
             return None
         px = path.mc_at(sx, last)

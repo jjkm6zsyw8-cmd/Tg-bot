@@ -49,3 +49,25 @@ def test_time_stop_on_clock_without_trades():
 
 def test_path_too_short_returns_none():
     assert simulate(trade(SCHEMES["A"]), path([(12, 2, 1, 41)], end_s=100), exec_slots=0) is None
+
+
+def test_variants_ladder_trailing_and_liquidity():
+    from phase2.variants import Rules, simulate_rules
+    from phase2.variants import V3 as LADDER
+    # лесенка: +20% и +30% по 25%, потом откат 20% от пика — остаток
+    p = path([(12, 2, 1, 52), (14, 2, 1, 56), (16, 2, 0, 44)])
+    r = simulate_rules(trade(SCHEMES["A"]), p, Rules("V3", **LADDER), exec_slots=0, events="path")
+    assert r["reason"] == "ladder_trail" and r["parts"] == 3
+    # V6: продаёт дев
+    p = path([(12, 9, 0, 39), (20, 2, 1, 60)])
+    r = simulate_rules(trade(SCHEMES["A"]), p, Rules("V6", liquidity=True), exec_slots=0, events="path", dev_w=9)
+    assert r["reason"] == "dev_sell"
+    # V5: 60 с без покупок
+    p = path([(12, 2, 0, 39), (12 + 70 / SLOT_S, 2, 1, 41)])
+    r = simulate_rules(trade(SCHEMES["A"]), p, Rules("V5", momentum=True), exec_slots=0, events="path")
+    assert r["reason"] == "no_buys_60s" and r["hold_s"] == pytest.approx(60, abs=1)
+    # отказы: продажа уходит на 2 с позже и платит за неудачную попытку
+    p = path([(12, 2, 1, 52), (12 + 2 / SLOT_S + 1, 2, 1, 60)])
+    r = simulate_rules(trade(SCHEMES["A"]), p, Rules("V1", stop=0.15, tp=0.25), exec_slots=0, events="path",
+                       fail_p=0.999)
+    assert r["failed"] >= 1

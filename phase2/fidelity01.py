@@ -63,7 +63,8 @@ def load(folder: str) -> tuple[pd.DataFrame, dict[int, Path], dict[int, tuple[np
         paths[int(m)] = Path(s=list(d.slot.values.astype(float)), w=list(d.w.fillna(-1).astype(int).values),
                              b=list(np.where(rs, 1, d.b.fillna(1)).astype(int)),
                              sol=list(np.where(rs, 0.0, d.sol.fillna(0.0)).astype(float)),
-                             mc=list(d.mc.values.astype(float)), end_s=float("inf"), cluster=cl)
+                             mc=list(d.mc.values.astype(float)), end_s=float("inf"), cluster=cl,
+                             q=list(d.q.values.astype(float)))
     return pos, paths, clock
 
 
