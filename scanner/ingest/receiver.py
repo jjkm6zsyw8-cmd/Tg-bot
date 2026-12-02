@@ -85,7 +85,8 @@ class Receiver:
                                            float(rel.get("pumpdata_min_sol", 0.2)),
                                            on_rows=lambda n: self._count("pumpdata_market", trades=n),
                                            route=self.pd_route if feed else None,
-                                           feed=self._pd_feed if feed else None, track=self.pd_track)
+                                           feed=self._pd_feed if feed else None, track=self.pd_track,
+                                           low_price=bool(rel.get("pumpdata_low_price", False)))
         self.sources: list[Source] = [self.pp]
         self.helius: HeliusSource | None = None
         if env.helius_ws_url:

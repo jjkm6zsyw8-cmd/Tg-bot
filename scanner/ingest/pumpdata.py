@@ -44,6 +44,13 @@ WSOL = "So11111111111111111111111111111111111111112"
 # капитализация бывает только от старта (~28 SOL) до завершения (~411 SOL) — средняя цена сделки вне [20; 600] — мусор
 MIN_SOL = 0.001
 CURVE_MC = (20.0, 600.0)
+# 02.12 (сверка 10 монет с блокчейном, владелец: «делай б»): кривая pump.fun у многих монет идёт не по учебной формуле —
+# произведение резервов меняется, цена падает НИЖЕ стартовой (6QQk…: 4.5 SOL, точные резервы из событий TradeEvent) и
+# бывает выше 411 (JEGn…: 440.6). Нижняя граница 20 выбрасывала настоящие сделки (B9Jv…: 19 из 40 за первые 30 с), и
+# падения монет были не видны. Флаг pumpdata_low_price (config.yaml): нижняя граница — CURVE_MC_LOW, а где формула
+# кривой с постоянным произведением ломается (цена после сделки не похожа на её среднюю цену) — средняя цена сделки.
+CURVE_MC_LOW = 0.01
+MC_AVG_BAND = (0.2, 5.0)                  # цена после сделки / средняя цена: шире — формула кривой неприменима
 # 27.11 (владелец: «нет цены выхода» у FUEL3 16, B8n7 12): монету купил отслеживаемый кошелёк или кошелёк охотника —
 # все её сделки (без порога min_sol) пишем столько секунд: правило A держит до 30 мин, с запасом 35
 HOT_S = 35 * 60
@@ -78,9 +85,10 @@ def _ts(v: Any) -> datetime:
     return datetime.now(timezone.utc)
 
 
-def parse(msg: Any) -> Row | None:
+def parse(msg: Any, low_price: bool = False) -> Row | None:
     """Сделка потока → строка market_trades. Пул в другой валюте — мимо; у пулов к SOL quote_mint = WSOL (сумма в
-    `sol`, quote_amount — в лампортах); «монета» WSOL (арбитраж SOL↔SOL на тысячи SOL) — мимо."""
+    `sol`, quote_amount — в лампортах); «монета» WSOL (арбитраж SOL↔SOL на тысячи SOL) — мимо.
+    low_price (02.12, флаг pumpdata_low_price): сделки кривой дешевле 20 SOL не выбрасываются (см. CURVE_MC_LOW)."""
     if not isinstance(msg, dict) or msg.get("type") != "trade":
         return None
     quote = msg.get("quote_mint")
@@ -108,7 +116,8 @@ def parse(msg: Any) -> Row | None:
     sub = zlib.crc32(f"{mint}|{wallet}|{side}|{msg.get('token_amount')}".encode())
     is_buy = side in ("buy", "b")
     avg = sol / tok * TOTAL_SUPPLY
-    if (pool == "pump" and not CURVE_MC[0] <= avg <= CURVE_MC[1]) or avg < 1.0:
+    lo = CURVE_MC_LOW if low_price else CURVE_MC[0]
+    if (pool == "pump" and not lo <= avg <= CURVE_MC[1]) or (pool != "pump" and avg < 1.0):
         return None
     if pool == "pump":
         # 27.11: цена ПОСЛЕ сделки, как у остальных источников (v_sol / v_tokens), а не средняя цена сделки — у
@@ -116,6 +125,8 @@ def parse(msg: Any) -> Row | None:
         # его покупки» выходил дешевле, чем возможен
         v_sol, v_tok = curve_reserves(sol, tok, is_buy)
         mc = v_sol / v_tok * TOTAL_SUPPLY
+        if low_price and not MC_AVG_BAND[0] <= mc / avg <= MC_AVG_BAND[1]:
+            mc = avg                      # 02.12: формула кривой неприменима (резервы не те) — честнее средняя цена
     else:
         mc = sol / tok * TOTAL_SUPPLY            # пул PumpSwap глубокий — средняя цена ≈ цена после сделки
     return Row(int(slot), int(idx), sub, _ts(msg.get("block_time") or msg.get("ts")), str(mint), str(wallet),
@@ -142,6 +153,10 @@ def to_trade(row: Row) -> Trade:
     slot, idx, sub, ts, mint, wallet, is_buy, sol, tok, mc, pool = row
     if pool == "pump":
         v_sol, v_tok = curve_reserves(sol, tok, is_buy)
+        if mc > 0 and abs(v_sol / v_tok * TOTAL_SUPPLY / mc - 1) > 1e-9:
+            # 02.12: parse заменил цену на среднюю (флаг pumpdata_low_price) — резервы под эту цену
+            v_sol = (mc * INITIAL_V_SOL * INITIAL_V_TOKENS / TOTAL_SUPPLY) ** 0.5
+            v_tok = INITIAL_V_SOL * INITIAL_V_TOKENS / v_sol
         real = max(0.0, v_tok - 279_900_000.0)
     else:
         v_sol, v_tok, real = mc, TOTAL_SUPPLY, None
@@ -155,8 +170,10 @@ class PumpDataStream:
 
     def __init__(self, db: Any, url: str, key: str, min_sol: float = 0.2,
                  on_rows: Callable[[int], None] | None = None, route: Callable[[Row], bool] | None = None,
-                 feed: Callable[[Trade], None] | None = None, track: Callable[[str], bool] | None = None):
+                 feed: Callable[[Trade], None] | None = None, track: Callable[[str], bool] | None = None,
+                 low_price: bool = False):
         self.db, self.url, self.key, self.min_sol = db, url, key, float(min_sol)
+        self.low_price = bool(low_price)          # 02.12: флаг pumpdata_low_price — сделки кривой дешевле 20 SOL
         self.on_rows = on_rows
         self.route, self.feed = route, feed          # 27.11: сделки новых монет — в основной поток, пока нет PumpPortal
         self.fed = 0
@@ -183,7 +200,7 @@ class PumpDataStream:
             return
         now = time.monotonic()
         for m in (msg if isinstance(msg, list) else [msg]):
-            row = parse(m)
+            row = parse(m, self.low_price)
             if row is None:
                 if isinstance(m, dict) and (m.get("error") or m.get("type") == "error"):
                     self.last_error = str(m.get("error") or m.get("message") or m)[:200]

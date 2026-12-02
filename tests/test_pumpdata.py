@@ -277,3 +277,38 @@ async def test_hunter_wallet_trades_come_from_pumpdata_while_helius_lacks_them(d
     trig = trigger_of({"slot": ev.slot, "signature": ev.signature, "mc_sol": 40.0, "source": ev.source,
                        "pool": ev.pool, "ts": ev.ts})
     assert trig["shadow_only"] is True and trig["trigger_slot"] == ev.slot
+
+
+def test_low_price_flag_keeps_cheap_curve_trades():
+    """02.12 (сверка с блокчейном): кривая pump.fun идёт не по учебной формуле — цена бывает ниже стартовой. Без флага
+    pumpdata_low_price всё как было (сделка дешевле 20 SOL — мимо); с флагом она сохраняется с разумной ценой."""
+    cheap = trade(side="sell", sol=0.0355, token_amount=2_119_300.0)       # B9Jv…: средняя цена 16.75 SOL
+    assert PD.parse(cheap) is None                                          # как было
+    r = PD.parse(cheap, low_price=True)
+    avg = 0.0355 / 2_119_300.0 * 1e9
+    assert r is not None and r.pool == "pump" and 0.2 * avg <= r.mc <= 5 * avg
+    ev = PD.to_trade(r)
+    assert abs(ev.v_sol / ev.v_tokens * 1e9 - r.mc) < 1e-6                  # резервы основного потока — под эту цену
+    # крайняя продажа (почти весь SOL кривой): по формуле цена после неё — пятая часть средней; такой формуле не верим,
+    # цена = средняя цена сделки
+    v, t = PD.curve_reserves(100.0, 1_070_000_000.0, False)
+    assert v / t * 1e9 < 0.2 * (100.0 / 1_070_000_000.0 * 1e9)
+    broken = PD.parse(trade(side="sell", sol=100.0, token_amount=1_070_000_000.0), low_price=True)
+    assert broken is not None and abs(broken.mc - 100.0 / 1_070_000_000.0 * 1e9) < 1e-9
+    assert abs(PD.to_trade(broken).v_sol / PD.to_trade(broken).v_tokens * 1e9 - broken.mc) < 1e-6
+    assert PD.parse(trade(sol=0.002, token_amount=400_000_000.0), low_price=True) is None   # 0.005 SOL MC — мусор
+    assert PD.parse(trade(venue="pumpswap", sol=0.002, token_amount=4_000_000.0), low_price=True) is None  # PumpSwap — как было
+    # обычная сделка с флагом и без — та же цена и те же резервы (флаг ничего не меняет там, где формула верна)
+    a, b = PD.parse(trade()), PD.parse(trade(), low_price=True)
+    assert a.mc == b.mc and PD.to_trade(a).v_sol == PD.to_trade(b).v_sol
+    st = PD.PumpDataStream(None, "wss://x/stream", "pdk_k", 0.0, low_price=True)
+    st.take(json.dumps([cheap]))
+    assert len(st.queue) == 1
+    off = PD.PumpDataStream(None, "wss://x/stream", "pdk_k", 0.0)
+    off.take(json.dumps([cheap]))
+    assert len(off.queue) == 0
+
+
+def test_low_price_flag_is_in_config():
+    from scanner.config import Settings, YamlConfig
+    assert Settings(YamlConfig("config/config.yaml")).reliability().get("pumpdata_low_price") is True
