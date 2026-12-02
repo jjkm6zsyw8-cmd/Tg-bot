@@ -111,7 +111,9 @@ def test_realistic_return_none_safe_and_costs():
 def test_size_big_exceeds_curve_and_impact():
     r = M.coin_row("M", coin(), TOK, GOOD)
     assert r["impact_60_big"] is not None and r["impact_60_big"] > 0.2            # 14 SOL двигают цену на десятки %
-    hi = M.coin_row("M", coin([tr(at(50), "BIG", True, 70.0, 150e6)]), TOK, GOOD)  # кривая почти закрыта
+    # кривая почти закрыта: крупная покупка, и следующая сделка — уже по новой цене (иначе это одиночный всплеск)
+    hi = M.coin_row("M", coin([tr(at(50), "BIG", True, 70.0, 150e6), tr(at(52), "NEXT", True, 1.0, 1.4e6)]), TOK, GOOD)
+    assert hi["q_spikes"] == 0
     assert hi["net_60_big"] is None and hi["why_60_big"] == "exceeds_curve"
 
 
@@ -189,6 +191,50 @@ def test_quality_report_bias_and_impossible_comparison():
     assert "допущенные − недопущенные" in q.verdict() and "валидных 1 и 1" in q.verdict()
 
 
+def test_clean_trade_units_junk_true_reserves():
+    """02.12 (сверка с блокчейном): 2nqx… — покупка 0.03 SOL с токенами в сырых единицах давала цену 0.00005 и +21 000%."""
+    tok, mc, fix = M.clean_trade(0.03, 6.25e11, True, "pump", None, False)
+    assert fix == "units" and tok == pytest.approx(6.25e5) and 40 < mc < 60          # ×10⁶ — обычная цена ~48
+    assert M.clean_trade(0.03, 3e17, True, "pump", None, False) is None              # и ×10⁶ невозможна — мусор
+    assert M.clean_trade(10.0, 1e6, True, "pump", None, False) is None               # 10 000 SOL на кривой — мусор
+    # цена из настоящих резервов (слежка Helius / PumpPortal), если похожа на среднюю цену сделки
+    assert M.clean_trade(0.0057, 4.5e5, False, "pump", 12.54, True)[1] == 12.54
+    assert M.clean_trade(0.0057, 4.5e5, False, "pump", 12.54, False)[1] != 12.54     # строка pumpdata — восстановление
+    assert M.clean_trade(0.0057, 4.5e5, False, "pump", 9999.0, True)[1] != 9999.0     # не похожа — не верим
+    tok, mc, fix = M.clean_trade(100.0, 1.07e9, False, "pump", None, False)           # формула кривой ломается
+    assert fix == "avg" and mc == pytest.approx(100.0 / 1.07e9 * 1e9)
+    assert M.clean_trade(1.0, 1e7, True, "pump-amm", None, False) == (1e7, 100.0, "")  # PumpSwap — как было
+
+
+def test_same_trade_twice_in_main_stream_counted_once():
+    """02.12 (сверка: покупка дева посчитана дважды): строка pumpdata и строка с подписью — одна сделка."""
+    rows = coin()
+    dup = tr(0, "DEV", True, 1.0, 34e6 * 1.0004, key="REALSIG")      # та же сделка от слежки Helius (токены ±0.1%)
+    r = M.coin_row("M", rows + [dup], TOK, GOOD)
+    base = M.coin_row("M", rows, TOK, GOOD)
+    assert r["q_dupes_t"] == 1 and r["c_dev_buy_sol"] == pytest.approx(base["c_dev_buy_sol"]) == pytest.approx(1.0)
+    assert r["f30_n_trades"] == base["f30_n_trades"] and r["q_capture_30m"] == 1.0   # копия в потоке рынка — найдена
+    other = tr(0, "DEV", True, 1.0, 40e6, key="REALSIG2")              # другие токены — другая сделка
+    assert M.coin_row("M", rows + [other], TOK, GOOD)["q_dupes_t"] == 0
+
+
+def test_price_spike_removed_without_lookahead():
+    rows = coin()
+    s_entry = M.slot_at(S0, 60) + M.DELAY_SLOTS
+    bad = M.Tr(s_entry, T0.timestamp(), "JUNK", True, 0.03, 6.25e5, 0.00005, "pump", "t", "SIGJ")  # цена ~0
+    after = tr(s_entry - S0 + 3, "X9", True, 0.3, 6e6)
+    clean = M.coin_row("M", rows + [after], TOK, GOOD)
+    r = M.coin_row("M", rows + [bad, after], TOK, GOOD)
+    assert r["q_spikes"] == 1 and r["o_entry60_mc"] == clean["o_entry60_mc"] and r["net_60"] == clean["net_60"]
+    # признаки на 60 с: всплеска ещё нет (он после горизонта) — как без него
+    assert r["f60_mc_last"] == clean["f60_mc_last"]
+    # всплеск — последняя сделка до горизонта: признаки его не чистят (следующей сделки ещё не видно), исходы — чистят
+    s60 = M.slot_at(S0, 60)
+    bad60 = M.Tr(s60, T0.timestamp(), "JUNK", True, 0.03, 6.25e5, 0.00005, "pump", "t", "SIGK")
+    r = M.coin_row("M", rows + [bad60, after], TOK, GOOD)
+    assert r["f60_mc_last"] == 0.00005 and r["q_spikes"] == 1 and r["o_entry60_mc"] == clean["o_entry60_mc"]
+
+
 async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
     import asyncpg
     try:
@@ -211,6 +257,11 @@ async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
             await db.execute("""INSERT INTO market_trades(slot, idx, sub, ts, mint, trader, is_buy, sol_amount,
                                     token_amount, mc_sol, pool) VALUES ($1, $2, 0, $3, 'PEER', $4, true, 0.3, 1e7, 30,
                                     'pump')""", slot, i, ts, f"P{i}")
+        # 02.12: строка с токенами в сырых единицах и строка-мусор (обе — у FULL, после 30 мин)
+        for sig, tok in (("RAWU", 6.25e11), ("JUNK", 3e17)):
+            await db.execute("""INSERT INTO trades(signature, mint, trader, is_buy, sol_amount, token_amount, mc_sol,
+                                    slot, ts, pool, source) VALUES ($1, 'FULL', 'W', true, 0.03, $2, 0, $3, $4, 'pump',
+                                    'helius')""", sig, tok, S0 + 9000, T0 + timedelta(minutes=33))
         for r in base():
             await db.execute("""INSERT INTO trades(signature, mint, trader, is_buy, sol_amount, token_amount, mc_sol,
                                     slot, ts, pool, source) VALUES ($1, 'FULL', $2, $3, $4, $5, $6, $7, $8, 'pump',
@@ -242,7 +293,8 @@ async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
         assert "сделок ≥0.2 SOL найдено 26 из 26" in summary
         qt = (tmp_path / "2026-11-20" / "quality_20261120.txt").read_text(encoding="utf-8")
         assert "stream_unmeasured 1" in qt and "12:00  сделок     26  найдено 100.00%" in qt
-        assert "НЕ исторический" in qt
+        assert "НЕ исторический" in qt and "мусор (цена невозможна): строк 1, монет 1" in qt
+        assert "токены в сырых единицах — исправлено: строк 1, монет 1" in qt and "мусора 1, единицы 1" in summary
         f = next((tmp_path / "2026-11-20").glob("market_coins_*.csv.gz"))
         with gzip.open(f, "rt", encoding="utf-8") as fh:
             got = {r["mint"]: r for r in csv.DictReader(fh, delimiter=";")}
@@ -250,6 +302,7 @@ async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
         assert got["FULL"]["q_stream_capture_30m"] == "1" and got["FULL"]["q_stream_rows_30m"] == "25"
         assert got["EMPTY"]["q_capture_30m"] == "" and got["EMPTY"]["analysis_eligible"] == "1"
         assert got["PEER"]["q_exclude_reason"] == "stream_unmeasured"
+        assert got["FULL"]["q_junk"] == "1" and got["FULL"]["q_units_fixed"] == "1"
         assert got["FULL"]["analysis_eligible"] == "1" and got["FULL"]["net_60"] != ""
         assert float(got["FULL"]["creation_ts"]) == pytest.approx(T0.timestamp(), abs=0.01)
         assert len(next(iter(got.values()))) == len(M.columns())

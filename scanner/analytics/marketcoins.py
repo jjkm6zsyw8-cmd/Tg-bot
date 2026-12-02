@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
-from ..ingest.pumpdata import curve_reserves
+from ..ingest.pumpdata import CURVE_MC_LOW, MC_AVG_BAND, curve_reserves
 from .curve import reserves_for_mc
 from .research import GzCsv, _send
 
@@ -71,6 +71,11 @@ STAKE_MAIN_SOL = 0.14                     # ставка тени бота (real
 STAKE_BIG_SOL = 14.0                      # проверка размера: ≈ $1000 при том же курсе
 BATCH = 300
 PART_BYTES = 20_000_000
+# 02.12 (сверка 10 монет с блокчейном): чистка строк. Сделка 2nqx… с ценой 0.00005 SOL — токены в сырых единицах (×10⁶):
+# 0.03 SOL при MC 48 → ровно 4.8e-05; из-за таких строк — ложные итоги +21 000%
+CURVE_JUNK_HIGH = 5_000.0                 # средняя цена сделки на кривой выше — мусор (на блокчейне видели до ~440)
+SPIKE = 10.0                              # цена одной сделки в 10+ раз от обеих соседних, а соседи согласны (в 3 раза)
+TOK_NEAR = 1e-3                           # одна сделка из двух источников: токены совпадают с точностью 0.1%
 
 
 @dataclass(frozen=True)
@@ -85,11 +90,12 @@ class Tr:
     pool: str
     src: str                              # t — trades (основной поток), m — market_trades
     key: str = ""                         # pd:блок:номер:сделка (pumpdata) или подпись транзакции
+    fix: str = ""                         # 02.12: units — токены были в сырых единицах; avg — цена = средняя цена сделки
 
 
 def trade_mc(sol: float, tok: float, buy: bool, pool: str, stored: float | None) -> float:
-    """MC после сделки одинаково для обоих источников: кривая — по восстановленным резервам (как бот для pumpdata),
-    PumpSwap — средняя цена сделки (резервов пула в потоке нет)."""
+    """MC после сделки: кривая — по восстановленным резервам (как бот для pumpdata), PumpSwap — средняя цена сделки
+    (резервов пула в потоке нет)."""
     if sol <= 0 or tok <= 0:
         return float(stored or 0.0)
     if pool == "pump":
@@ -98,8 +104,48 @@ def trade_mc(sol: float, tok: float, buy: bool, pool: str, stored: float | None)
     return sol / tok * SUPPLY
 
 
+def clean_trade(sol: float, tok: float, buy: bool, pool: str, stored: float | None, true_reserves: bool
+                ) -> tuple[float, float, str] | None:
+    """02.12 (сверка с блокчейном): токены, цена и признак починки — или None, если строка — мусор.
+    · Цена кривой ниже 0.01 SOL, а ×10⁶ — обычная: токены в сырых единицах → делим (fix=units). Иначе — мусор.
+    · Цена кривой выше 5000 SOL — мусор.
+    · true_reserves (слежка Helius, PumpPortal — цена из настоящих резервов кривой): если она похожа на среднюю цену
+      сделки (0.2–5×), берём её — кривая pump.fun часто идёт не по учебной формуле, и восстановление по сделке врёт.
+    · Иначе восстановление по формуле; не похоже на среднюю цену (0.2–5×) — средняя цена сделки (fix=avg)."""
+    if sol <= 0 or tok <= 0:
+        return tok, float(stored or 0.0), ""
+    fix = ""
+    avg = sol / tok * SUPPLY
+    if pool != "pump":
+        return tok, avg, ""
+    if avg < CURVE_MC_LOW:
+        if not CURVE_MC_LOW <= avg * 1e6 <= CURVE_JUNK_HIGH:
+            return None
+        tok, avg, fix = tok / 1e6, avg * 1e6, "units"
+    if avg > CURVE_JUNK_HIGH:
+        return None
+    if true_reserves and stored and stored > 0 and MC_AVG_BAND[0] <= stored / avg <= MC_AVG_BAND[1] and not fix:
+        return tok, float(stored), ""
+    mc = trade_mc(sol, tok, buy, pool, stored)
+    if not MC_AVG_BAND[0] <= mc / avg <= MC_AVG_BAND[1]:
+        return tok, avg, fix or "avg"
+    return tok, mc, fix
+
+
 def _approx(r: Tr) -> tuple[int, str, bool, int]:
     return (r.slot, r.wallet, r.buy, int(round(r.tok)))
+
+
+def _take_near(pool: dict[tuple[int, str, bool], list[float]], r: Tr) -> bool:
+    """Найти в pool сделку того же блока, кошелька и стороны с теми же токенами (±0.1%) и вычеркнуть её."""
+    lst = pool.get((r.slot, r.wallet, r.buy))
+    if not lst:
+        return False
+    for i, x in enumerate(lst):
+        if abs(x - r.tok) <= max(1.0, TOK_NEAR * max(x, r.tok)):
+            lst.pop(i)
+            return True
+    return False
 
 
 def dedupe(rows: list[Tr]) -> tuple[list[Tr], dict[str, int], list[tuple[int, bool]]]:
@@ -111,22 +157,35 @@ def dedupe(rows: list[Tr]) -> tuple[list[Tr], dict[str, int], list[tuple[int, bo
     Возвращает строки, счётчики и для каждой строки market_trades — (блок, нашлась ли в trades)."""
     t_rows = [r for r in rows if r.src == "t"]
     m_rows = [r for r in rows if r.src == "m"]
-    pd_keys = {r.key for r in t_rows if r.key.startswith("pd:")}
-    other = Counter(_approx(r) for r in t_rows if not r.key.startswith("pd:"))
+    pd_t = [r for r in t_rows if r.key.startswith("pd:")]
+    sig_t = [r for r in t_rows if not r.key.startswith("pd:")]
+    pd_keys = {r.key for r in pd_t}
+    st = {"exact": 0, "approx": 0, "collision": 0, "dupes_t": 0}
+    # 02.12 (сверка с блокчейном: покупка дева посчитана дважды, лишняя покупка 0.14 SOL): одна сделка в основном
+    # потоке дважды — строка pumpdata (pd:…) и строка с настоящей подписью (слежка Helius, PumpPortal, проверка
+    # кошелька). Оставляем вторую: у неё настоящие резервы кривой.
+    sig_pool: dict[tuple[int, str, bool], list[float]] = defaultdict(list)
+    for r in sig_t:
+        sig_pool[(r.slot, r.wallet, r.buy)].append(r.tok)
+    keep = list(sig_t)
+    for r in pd_t:
+        if _take_near(sig_pool, r):
+            st["dupes_t"] += 1
+        else:
+            keep.append(r)
+    other: dict[tuple[int, str, bool], list[float]] = defaultdict(list)
+    for r in sig_t:
+        other[(r.slot, r.wallet, r.buy)].append(r.tok)
     m_count = Counter(_approx(r) for r in m_rows)
-    st = {"exact": 0, "approx": 0, "collision": 0}
-    keep = list(t_rows)
     seen_m: list[tuple[int, bool]] = []
     for r in m_rows:
         if r.key in pd_keys:
             st["exact"] += 1
             seen_m.append((r.slot, True))
             continue
-        k = _approx(r)
-        if other[k] > 0:
-            other[k] -= 1
+        if _take_near(other, r):
             st["approx"] += 1
-            if m_count[k] > 1:
+            if m_count[_approx(r)] > 1:
                 st["collision"] += 1
             seen_m.append((r.slot, True))
             continue
@@ -183,6 +242,19 @@ class StreamCapture:
                     bad += b / a < CAPTURE_MIN
             out.append((h, n, hit, mins, bad))
         return out
+
+
+def despike(rows: list[Tr]) -> tuple[list[Tr], int]:
+    """02.12: убрать одиночные всплески цены — сделка в SPIKE раз дороже или дешевле обеих соседних, а соседи между
+    собой согласны (в 3 раза). Решение — только по переданным сделкам: признакам передаётся срез до горизонта, и
+    будущее в чистку не попадает."""
+    idx = [i for i, r in enumerate(rows) if r.mc > 0]
+    bad = set()
+    for a, b, c in zip(idx, idx[1:], idx[2:]):
+        p, x, n = rows[a].mc, rows[b].mc, rows[c].mc
+        if max(p, n) <= 3 * min(p, n) and (x > SPIKE * max(p, n) or x * SPIKE < min(p, n)):
+            bad.add(b)
+    return ([r for i, r in enumerate(rows) if i not in bad], len(bad)) if bad else (rows, 0)
 
 
 def start(rows: list[Tr], tok_row: dict[str, Any] | None, seen_m: list[tuple[int, bool]],
@@ -453,9 +525,10 @@ def outcomes(rows: list[Tr], st: dict[str, Any], tok_row: dict[str, Any] | None)
     return out
 
 
-def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, stream: StreamCapture | None = None
-             ) -> dict[str, Any]:
+def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, stream: StreamCapture | None = None,
+             junk: int = 0) -> dict[str, Any]:
     rows, dd, seen_m = dedupe(rows)
+    clean, n_spikes = despike(rows)
     st = start(rows, tok_row, seen_m, stream)
     row: dict[str, Any] = {"mint": mint, "creation_ts": None, "creation_slot": st["s0"],
                            "creation_source": st["creation_source"], "cohort": st["cohort"],
@@ -465,7 +538,9 @@ def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, stream: 
               "q_stream_rows_30m", "q_t_rows_30m", "q_feed_5m", "q_rows_5m", "q_small_trades_5m"):
         row[k] = st[k]
     row.update(q_rows_total=len(rows), q_dupes_exact=dd["exact"], q_dupes_approx=dd["approx"],
-               q_collision_risk=dd["collision"])
+               q_collision_risk=dd["collision"], q_dupes_t=dd["dupes_t"], q_spikes=n_spikes, q_junk=junk,
+               q_units_fixed=sum(1 for r in rows if r.fix == "units"),
+               q_mc_avg=sum(1 for r in rows if r.fix == "avg"))
     if tok_row and tok_row.get("created_at") is not None and st["creation_source"] == "tokens":
         row["creation_ts"] = tok_row["created_at"].timestamp()
     elif rows:
@@ -478,8 +553,9 @@ def coin_row(mint: str, rows: list[Tr], tok_row: dict[str, Any] | None, stream: 
     bundle, snipers = groups(rows, st)
     row.update(creation(rows, st, bundle, snipers))
     for h in HORIZONS_S:
-        row.update(features(upto(rows, slot_at(st["s0"], h)), h, st, bundle, snipers))   # срез ДО вызова
-    row.update(outcomes(rows, st, tok_row))
+        # срез ДО вызова; всплески чистятся только внутри среза — будущее в признаки не попадает
+        row.update(features(despike(upto(rows, slot_at(st["s0"], h)))[0], h, st, bundle, snipers))
+    row.update(outcomes(clean, st, tok_row))
     return row
 
 
@@ -525,24 +601,32 @@ async def load_day(con: Any, day0: datetime, day1: datetime, limit: int | None =
     return {m: coins[m] for m in mints}
 
 
-async def load_rows(con: Any, mints: list[str], since: datetime, until: datetime) -> dict[str, list[Tr]]:
+async def load_rows(con: Any, mints: list[str], since: datetime, until: datetime, junk: Counter[str] | None = None
+                    ) -> dict[str, list[Tr]]:
+    """Сделки монет из обеих таблиц; строки-мусор (clean_trade → None) не берутся, их число — в junk по монетам."""
     out: dict[str, list[Tr]] = defaultdict(list)
+    junk = junk if junk is not None else Counter()
+
+    def add(r: Any, src: str, key: str) -> None:
+        sol, tok, pool = float(r["sol_amount"] or 0), float(r["token_amount"] or 0), r["pool"] or "pump"
+        c = clean_trade(sol, tok, bool(r["is_buy"]), pool, r["mc_sol"], src == "t" and not key.startswith("pd:"))
+        if c is None:
+            junk[r["mint"]] += 1
+            return
+        tok, mc, fix = c
+        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]), sol, tok, mc, pool,
+                                 src, key, fix))
+
     for r in await con.fetch(
             """SELECT mint, slot, extract(epoch FROM ts) AS ts, trader, is_buy, sol_amount, token_amount, mc_sol,
                       pool, signature FROM trades
                WHERE mint = ANY($1::text[]) AND ts >= $2 AND ts < $3 AND slot IS NOT NULL""", mints, since, until):
-        sol, tok, pool = float(r["sol_amount"] or 0), float(r["token_amount"] or 0), r["pool"] or "pump"
-        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]), sol, tok,
-                                 trade_mc(sol, tok, bool(r["is_buy"]), pool, r["mc_sol"]), pool, "t",
-                                 r["signature"] or ""))
+        add(r, "t", r["signature"] or "")
     for r in await con.fetch(
             """SELECT mint, slot, idx, sub, extract(epoch FROM ts) AS ts, trader, is_buy, sol_amount, token_amount,
                       mc_sol, pool FROM market_trades WHERE mint = ANY($1::text[]) AND ts >= $2 AND ts < $3""",
             mints, since, until):
-        sol, tok, pool = float(r["sol_amount"] or 0), float(r["token_amount"] or 0), r["pool"] or "pump"
-        out[r["mint"]].append(Tr(int(r["slot"]), float(r["ts"]), r["trader"], bool(r["is_buy"]), sol, tok,
-                                 trade_mc(sol, tok, bool(r["is_buy"]), pool, r["mc_sol"]), pool, "m",
-                                 f"pd:{r['slot']}:{r['idx']}:{r['sub']}"))
+        add(r, "m", f"pd:{r['slot']}:{r['idx']}:{r['sub']}")
     return out
 
 
@@ -590,6 +674,8 @@ class Quality:
         self.pool_mismatch = 0
         self.size: Counter[str] = Counter()
         self.vals: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+        self.clean_rows: Counter[str] = Counter()     # 02.12: чистка строк — сколько строк и у скольких монет
+        self.clean_coins: Counter[str] = Counter()
 
     @staticmethod
     def group(r: dict[str, Any]) -> list[str]:
@@ -600,6 +686,10 @@ class Quality:
 
     def add(self, r: dict[str, Any]) -> None:
         self.n += 1
+        for k in ("q_dupes_t", "q_spikes", "q_junk", "q_units_fixed", "q_mc_avg"):
+            if r.get(k):
+                self.clean_rows[k] += r[k]
+                self.clean_coins[k] += 1
         self.by["cohort:" + r["cohort"]] += 1
         self.by["class:" + r["data_class"]] += 1
         self.by["why:" + (r["q_exclude_reason"] or "admitted")] += 1
@@ -654,10 +744,18 @@ class Quality:
         return (f"net_30: допущенные − недопущенные = {(ma - mb) * 100:+.1f} п.п. по среднему, {(da - db) * 100:+.1f} "
                 f"п.п. по медиане (валидных {len(a)} и {len(b)}). Большая разница — признак смещения от фильтра.")
 
+    def cleaning(self) -> str:
+        names = (("q_dupes_t", "дубль сделки в основном потоке"), ("q_spikes", "одиночный всплеск цены"),
+                 ("q_junk", "мусор (цена невозможна)"), ("q_units_fixed", "токены в сырых единицах — исправлено"),
+                 ("q_mc_avg", "формула кривой неприменима — цена = средняя цена сделки"))
+        return "; ".join(f"{label}: строк {self.clean_rows[k]}, монет {self.clean_coins[k]}" for k, label in names)
+
     def headline(self) -> str:
         adm = self.by["why:admitted"]
         cm = self.capture_mean()
-        return (f"допущено {adm} из {self.n} · полнота монеты: средняя "
+        return (f"чистка — дублей {self.clean_rows['q_dupes_t']}, всплесков {self.clean_rows['q_spikes']}, "
+                f"мусора {self.clean_rows['q_junk']}, единицы {self.clean_rows['q_units_fixed']} · "
+                f"допущено {adm} из {self.n} · полнота монеты: средняя "
                 f"{'—' if cm is None else f'{cm:.3f}'} (измерена {len(self.cap)}, не измерима {self.cap_none}), "
                 f"сделок ≥0.2 SOL найдено {self.m_hit} из {self.m_n} · {self.verdict()}")
 
@@ -697,6 +795,7 @@ class Quality:
         for h, sn, hit, mins, bad in stream.hours(day0):
             out.append(f"  {h:02d}:00  сделок {sn:6d}  найдено {hit / sn:7.2%}  минут < 98%: {bad} из {mins}"
                        if sn else f"  {h:02d}:00  данных нет")
+        out += ["", "ЧИСТКА СТРОК (02.12, сверка с блокчейном): " + self.cleaning()]
         out += ["", "ПОЧЕМУ ПУСТ ГЛАВНЫЙ ИТОГ net_30 (решение на 30 с, вход +0.86 с, выход через 15 мин, 0.14 SOL):",
                 "  " + ", ".join(f"{k} {v}" for k, v in self.why30.most_common()),
                 "  без фильтра допуска (net_30_raw): " + ", ".join(f"{k} {v}" for k, v in self.why30_raw.most_common()),
@@ -730,6 +829,15 @@ README = """Рынок pump.fun: одна строка на монету, рож
   q_dupes_exact / q_dupes_approx / q_collision_risk — дубли двух таблиц: точно (pd:блок:номер:сделка) и приближённо
     (блок, кошелёк, сторона, токены — для сделок слежки Helius / PumpPortal). collision — ключ не уникален: две
     разные сделки одного кошелька в одном блоке могли склеиться. Подписей в потоке нет, поэтому точной гарантии нет.
+
+ЧИСТКА СТРОК (02.12, сверка 10 монет с блокчейном): q_junk — строки с невозможной ценой (не взяты); q_units_fixed —
+  токены были в сырых единицах (×10⁶), исправлено; q_dupes_t — одна сделка дважды в основном потоке (строка pumpdata
+  и строка с подписью), взята одна; q_spikes — одиночный всплеск цены в 10+ раз от обеих соседних сделок (в признаках —
+  только по сделкам до горизонта); q_mc_avg — формула кривой неприменима, цена = средняя цена сделки. Для слежки
+  Helius и PumpPortal берётся цена из настоящих резервов кривой (кривая pump.fun часто не учебная: цена бывает ниже
+  стартовой 27.96 SOL и выше 411).
+  ОГРАНИЧЕНИЕ: до флага pumpdata_low_price (02.12) приёмник выбрасывал сделки кривой со средней ценой ниже 20 SOL —
+  падения монет видны хуже, итоги оптимистичнее. net_H_big (14 SOL) считается по учебной формуле — ненадёжен.
 
 ПРИЗНАКИ: c_* — к блоку создания +5 (~1.1 с); fH_* — к H = 30, 60, 120, 300 с (только сделки до этого блока).
   Бандлы, снайперы, топ-10 держателей, дев при dev_source=first_buy — APPROXIMATE.
@@ -790,9 +898,10 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
         progress(f"{d}: монет {len(mints)}")
         for k in range(0, len(mints), BATCH):
             part = mints[k:k + BATCH]
-            rows = await load_rows(con, part, day0 - timedelta(seconds=10), day1 + timedelta(seconds=WINDOW_S))
+            junk: Counter[str] = Counter()
+            rows = await load_rows(con, part, day0 - timedelta(seconds=10), day1 + timedelta(seconds=WINDOW_S), junk)
             for m in part:
-                r = coin_row(m, rows.get(m, []), coins[m], stream)
+                r = coin_row(m, rows.get(m, []), coins[m], stream, junk[m])
                 q.add(r)
                 n_rows += r["q_rows_total"]
                 tot[r["data_class"]] += 1
