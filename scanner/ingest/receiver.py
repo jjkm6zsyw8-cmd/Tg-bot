@@ -32,6 +32,8 @@ from .pumpdata import PumpDataStream
 from .sources import HeliusSource, LogsSource, PumpPortalSource, Source, WatchSource
 
 log = logging.getLogger(__name__)
+# 05.12: цена дороже — мусор (крупнейшие монеты рынка — десятки млн SOL); в последнюю цену и пик монеты не идёт
+MC_SANE_SOL = 1e8
 
 
 class LruSet:
@@ -686,14 +688,16 @@ class Receiver:
                         mc = mc_sol(t.v_sol, t.v_tokens)
                         a = agg.setdefault(t.mint, [t.ts, 0.0, 0.0, t.ts])
                         a[0] = min(a[0], t.ts)
-                        if mc > 0:
+                        if 0 < mc < MC_SANE_SOL:          # 05.12: мусорная цена не попадает в последнюю и пик
                             if t.ts >= a[3]:
                                 a[1], a[3] = mc, t.ts
                             a[2] = max(a[2], mc)
                     await conn.executemany(
+                        # 05.12: «$3 > 0» без приведения — Postgres считал $3 целым (int4): цена писалась без
+                        # дробной части, а цена больше 2.1 млрд роняла ВСЮ запись пачки (сделки, монеты, миграции)
                         """UPDATE tokens SET created_at = LEAST(created_at, $2),
-                               last_mc_sol = CASE WHEN $3 > 0 THEN $3 ELSE last_mc_sol END,
-                               peak_mc_sol = GREATEST(COALESCE(peak_mc_sol, 0), $4) WHERE mint = $1""",
+                               last_mc_sol = CASE WHEN $3::float8 > 0 THEN $3::float8 ELSE last_mc_sol END,
+                               peak_mc_sol = GREATEST(COALESCE(peak_mc_sol, 0), $4::float8) WHERE mint = $1""",
                         [(m, a[0], a[1], a[2]) for m, a in agg.items()])
                 if migr:
                     await conn.executemany(
