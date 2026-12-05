@@ -39,9 +39,9 @@ def setup_logging(level: str, name: str) -> None:
 # разовые команды (run_tool): новая команда — и сюда, иначе «неизвестная команда» (tests/test_cli.py)
 TOOLS = ("recluster", "history", "verify", "real-check", "real-export", "lookalike", "dune-scout", "cobuyers",
          "patterns", "dips", "whynot", "migration", "research", "copycheck", "jupcheck", "trendfeat", "hunt", "ppcost",
-         "datacheck", "pdcheck", "shadowwhy", "exitdata", "marketcoins")
+         "datacheck", "pdcheck", "shadowwhy", "exitdata", "marketcoins", "marketpaths")
 # 01.12 (Фаза 2): команды только для чтения — без обновления схемы при запуске (в нём есть UPDATE)
-READ_ONLY_TOOLS = ("exitdata", "marketcoins")
+READ_ONLY_TOOLS = ("exitdata", "marketcoins", "marketpaths")
 
 
 async def main(cmd: str) -> None:
@@ -374,6 +374,16 @@ async def run_tool(cmd: str, db: Database) -> None:
                                send="--no-send" not in args,
                                limit=int(args[args.index("--limit") + 1]) if "--limit" in args else None,
                                progress=lambda m: print(m, file=sys.stderr, flush=True)))
+    elif cmd == "marketpaths":
+        # 05.12 (Фаза 6): пути цены монет для поиска входов и выходов, только чтение:
+        # python -m scanner marketpaths --day 2026-12-06 [--to 2026-12-07] [--limit 200] [--no-send]
+        from .config import load_env
+        from .analytics.marketpaths import run as paths_run
+        print(await paths_run(db, load_env(), day=args[args.index("--day") + 1] if "--day" in args else None,
+                              until=args[args.index("--to") + 1] if "--to" in args else None,
+                              send="--no-send" not in args,
+                              limit=int(args[args.index("--limit") + 1]) if "--limit" in args else None,
+                              progress=lambda m: print(m, file=sys.stderr, flush=True)))
     elif cmd == "ppcost":
         # 27.11: сколько PumpPortal стоил в SOL по дням: python -m scanner ppcost [--days 30]
         from .analytics.datacheck import pp_cost_text
