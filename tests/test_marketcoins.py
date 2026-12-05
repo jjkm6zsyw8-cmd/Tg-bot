@@ -172,6 +172,31 @@ def test_stream_window_excludes_own_trades():
     assert hours[12][1:] == (1060, 55, 3, 2)                        # 12:00: сделок, найдено, минут, из них < 98%
 
 
+async def test_version_marker_old_filter_and_v3():
+    """03.12: версия данных по факту — есть ли сделки кривой дешевле 20 SOL и с какого часа."""
+    from datetime import date as _d
+    try:
+        db = await Database(DSN).connect(min_size=1, max_size=2)
+    except Exception:  # noqa: BLE001
+        pytest.skip("PostgreSQL недоступен")
+    try:
+        await db.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        await db.migrate()
+        day0 = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        async with db.p.acquire() as con:
+            v = await M.load_version(con, day0, day0 + timedelta(days=1))
+            assert v["n"] == 0 and v["kind"].startswith("старый фильтр")
+            await con.execute("""INSERT INTO trades(signature, mint, trader, is_buy, sol_amount, token_amount, mc_sol, slot,
+                                   ts, pool, source) VALUES ('pd:1:1:1', 'M', 'W', false, 0.01, 1e6, 10, 1, $1, 'pump',
+                                   'pumpdata')""", day0 + timedelta(minutes=3))
+            v = await M.load_version(con, day0, day0 + timedelta(days=1))
+            assert v["n"] == 1 and v["kind"].startswith("новый фильтр с начала суток")
+        text = M.Quality().text(_d(2026, 12, 4), None, M.StreamCapture({}), day0, v)
+        assert "ВЕРСИЯ ДАННЫХ: новый фильтр с начала суток — v3" in text and "первая 00:03 UTC" in text
+    finally:
+        await db.close()
+
+
 def test_quality_report_bias_and_impossible_comparison():
     q = M.Quality()
     q.add(M.coin_row("A", coin(), TOK, GOOD))                                     # допущена
@@ -276,6 +301,10 @@ async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
             await db.execute("""INSERT INTO market_trades(slot, idx, sub, ts, mint, trader, is_buy, sol_amount,
                                     token_amount, mc_sol, pool) VALUES ($1, 0, 0, $2, $3, 'W', true, 0.5, 17e6, 29,
                                     'pump')""", S0 + 10 + i, ts, mint)
+        # 03.12: сделка кривой дешевле 20 SOL от pumpdata (у старой монеты — в число монет суток не попадает)
+        await db.execute("""INSERT INTO trades(signature, mint, trader, is_buy, sol_amount, token_amount, mc_sol,
+                                slot, ts, pool, source) VALUES ('pd:1:1:1', 'OLD', 'W', false, 0.01, 1e6, 10, $1, $2,
+                                'pump', 'pumpdata')""", S0 + 99, T0 + timedelta(hours=3))
         before = await db.fetchval("SELECT count(*) FROM trades") + await db.fetchval("SELECT count(*) FROM tokens")
         seen = []
         orig = asyncpg.connection.Connection.transaction
@@ -289,11 +318,13 @@ async def test_marketcoins_day_read_only(tmp_path, monkeypatch):
         # OLD — не эти сутки; PEER — в её окне чужих сделок мало (1 < 20): поток не проверить → не допущена;
         # EMPTY — сделок нет, поток в окне цел (26 сделок, найдены все) → мёртвая монета допущена
         assert "монет 4 · full 2, с пробелами 1, first_seen 1, без начала 0" in summary, summary
+        assert "[смешанные сутки (новый фильтр включён в течение суток)]" in summary   # сделка дешевле 20 SOL в 15:00
         assert "дубли точно 26" in summary and "допущено 2 из 4" in summary
         assert "сделок ≥0.2 SOL найдено 26 из 26" in summary
         qt = (tmp_path / "2026-11-20" / "quality_20261120.txt").read_text(encoding="utf-8")
         assert "stream_unmeasured 1" in qt and "12:00  сделок     26  найдено 100.00%" in qt
         assert "НЕ исторический" in qt and "мусор (цена невозможна): строк 1, монет 1" in qt
+        assert "ВЕРСИЯ ДАННЫХ: смешанные сутки" in qt and "основной поток 1 (первая 15:00 UTC, часов с ними 1 из 24)" in qt
         assert "токены в сырых единицах — исправлено: строк 1, монет 1" in qt and "мусора 1, единицы 1" in summary
         f = next((tmp_path / "2026-11-20").glob("market_coins_*.csv.gz"))
         with gzip.open(f, "rt", encoding="utf-8") as fh:

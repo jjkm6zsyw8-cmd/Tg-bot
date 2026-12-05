@@ -647,6 +647,24 @@ async def load_stream(con: Any, day0: datetime, day1: datetime) -> StreamCapture
     return StreamCapture({int(r["minute"]): (int(r["n"]), int(r["hit"])) for r in rows})
 
 
+async def load_version(con: Any, day0: datetime, day1: datetime) -> dict[str, Any]:
+    """03.12 (владелец: «три версии данных — не смешивать»): сколько за сутки сделок кривой дешевле 20 SOL от pumpdata.
+    До флага pumpdata_low_price (коммит 380e7d9) приёмник их выбрасывал — ноль значит старый фильтр."""
+    row = await con.fetchrow(
+        """SELECT count(*) AS n, min(ts) AS first, count(DISTINCT date_trunc('hour', ts)) AS hours FROM trades
+           WHERE source = 'pumpdata' AND pool = 'pump' AND mc_sol < 20 AND ts >= $1 AND ts < $2""", day0, day1)
+    m = await con.fetchval("""SELECT count(*) FROM market_trades WHERE pool = 'pump' AND mc_sol < 20
+                               AND ts >= $1 AND ts < $2""", day0, day1)
+    n, first = int(row["n"] or 0), row["first"]
+    if n == 0 and not m:
+        kind = "старый фильтр (сделок дешевле 20 SOL нет) — v2, не для гипотез"
+    elif first is not None and first <= day0 + timedelta(minutes=30):
+        kind = "новый фильтр с начала суток — v3 (если фильтр не выключали)"
+    else:
+        kind = "смешанные сутки (новый фильтр включён в течение суток) — не для гипотез"
+    return {"n": n, "market": int(m or 0), "first": first, "hours": int(row["hours"] or 0), "kind": kind}
+
+
 def _mean_median(v: list[float]) -> tuple[float, float]:
     s = sorted(v)
     n = len(s)
@@ -759,10 +777,17 @@ class Quality:
                 f"{'—' if cm is None else f'{cm:.3f}'} (измерена {len(self.cap)}, не измерима {self.cap_none}), "
                 f"сделок ≥0.2 SOL найдено {self.m_hit} из {self.m_n} · {self.verdict()}")
 
-    def text(self, d: date, sol_usd: float | None, stream: StreamCapture, day0: datetime) -> str:
+    def text(self, d: date, sol_usd: float | None, stream: StreamCapture, day0: datetime,
+             version: dict[str, Any] | None = None) -> str:
         n, by = self.n, self.by
         adm = by["why:admitted"]
-        out = [f"Качество данных marketcoins за {d:%d.%m.%Y} (сутки UTC). Только чтение базы.", "",
+        out = [f"Качество данных marketcoins за {d:%d.%m.%Y} (сутки UTC). Только чтение базы.", ""]
+        if version is not None:
+            first = version["first"].strftime("%H:%M UTC") if version["first"] else "—"
+            out += [f"ВЕРСИЯ ДАННЫХ: {version['kind']}. Сделок кривой дешевле 20 SOL от pumpdata: основной поток "
+                    f"{version['n']} (первая {first}, часов с ними {version['hours']} из 24), поток рынка "
+                    f"{version['market']}.", ""]
+        out += [
                f"Монет всего: {n}",
                f"  когорты: confirmed {by['cohort:confirmed']}, first_seen {by['cohort:first_seen']}, "
                f"unknown {by['cohort:unknown']}",
@@ -892,6 +917,7 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
         sol_usd = float(((await con.fetchval("SELECT value FROM kv WHERE key = 'sol_usd'")) or {}).get("price")
                         or 0) or None                     # только справочно: текущий курс, не исторический
         stream = await load_stream(con, day0, day1)
+        version = await load_version(con, day0, day1)
         progress(f"{d}: полнота потока по минутам — {len(stream.minutes)} мин, {time.monotonic() - t_start:.0f} с")
         coins = await load_day(con, day0, day1, limit)
         mints = list(coins)
@@ -916,11 +942,11 @@ async def run_day(db: Any, env: Any, d: date, send: bool, limit: int | None, pro
         f.write(README)
     quality = os.path.join(folder, f"quality_{d:%Y%m%d}.txt")
     with open(quality, "w", encoding="utf-8") as f:
-        f.write(q.text(d, sol_usd, stream, day0))
+        f.write(q.text(d, sol_usd, stream, day0, version))
     files = [os.path.join(folder, "README.txt"), quality, *w.files]
     size = sum(os.path.getsize(p) for p in files)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    summary = (f"🧭 Рынок {d:%d.%m}: монет {len(mints)} · full {tot['full']}, с пробелами {tot['confirmed_gaps']}, "
+    summary = (f"🧭 Рынок {d:%d.%m} [{version['kind'].split(' — ')[0]}]: монет {len(mints)} · full {tot['full']}, с пробелами {tot['confirmed_gaps']}, "
                f"first_seen {tot['partial']}, без начала {tot['no_start']} · сделок {n_rows} · дубли точно "
                f"{tot['dupes_exact']}, приближённо {tot['dupes_approx']}, риск склейки {tot['collision']} · "
                f"{q.headline()} · {size / 1e6:.1f} МБ · {time.monotonic() - t_start:.0f} с, память до {rss:.0f} МБ · "
