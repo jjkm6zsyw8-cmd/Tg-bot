@@ -281,3 +281,37 @@ async def test_pumpswap_trade_price_from_own_parse_wins_over_pumpportal():
         assert r["mc_sol"] == pytest.approx(253.7, abs=0.1) and r["source"] == "blocks"
     finally:
         await db.close()
+
+
+async def test_flush_keeps_batch_with_junk_price_and_mc_decimals():
+    """05.12 (лог ingest: «value out of int32 range»): в UPDATE tokens параметр $3 был целым — цена писалась без
+    дробной части, а мусорная цена (9.46e16) роняла запись всей пачки: сделки других монет пропадали."""
+    db = await _db()
+    if db is None:
+        pytest.skip("PostgreSQL недоступен (TEST_DATABASE_URL)")
+    try:
+        await _junk_price_case(db)
+    finally:
+        await db.close()
+
+
+async def _junk_price_case(db):
+    env = Env(database_url=DSN, redirect_base="https://bot.example", rpc_url="http://127.0.0.1:9",
+              allowed_user_ids="111", bot_token="x", helius_api_key="")
+    rec = Receiver(env, Settings(YamlConfig("config/config.yaml")), db)
+    now = datetime.now(timezone.utc)
+    for m in ("GOOD", "JUNK"):
+        await rec.sink(TokenCreated(signature=f"c{m}", mint=m, deployer="D", creator="D", name="C", symbol="C", uri="",
+                                    slot=1, ts=now, source="helius", received_at=now))
+    await rec.flush()
+    v_sol = 30.0 * 1.5
+    await rec.sink(Trade(signature="t1", mint="GOOD", trader="A", is_buy=True, sol_amount=1.0, token_amount=1e6,
+                         v_sol=v_sol, v_tokens=v_sol / 45.7e-9, slot=2, ts=now, source="helius"))
+    await rec.sink(Trade(signature="t2", mint="JUNK", trader="B", is_buy=True, sol_amount=1.0, token_amount=1e6,
+                         v_sol=9.4641668989e16, v_tokens=1e9, slot=2, ts=now, source="helius"))
+    await rec.flush()
+    assert await db.fetchval("SELECT count(*) FROM trades WHERE signature IN ('t1', 't2')") == 2   # пачка цела
+    good = await db.fetchrow("SELECT last_mc_sol, peak_mc_sol FROM tokens WHERE mint = 'GOOD'")
+    assert abs(good["last_mc_sol"] - 45.7) < 1e-6 and abs(good["peak_mc_sol"] - 45.7) < 1e-6   # не 45.0
+    junk = await db.fetchrow("SELECT last_mc_sol, peak_mc_sol FROM tokens WHERE mint = 'JUNK'")
+    assert (junk["peak_mc_sol"] or 0) < 1e8                                                    # мусор не стал пиком
