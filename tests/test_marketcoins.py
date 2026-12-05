@@ -186,6 +186,12 @@ async def test_version_marker_old_filter_and_v3():
         async with db.p.acquire() as con:
             v = await M.load_version(con, day0, day0 + timedelta(days=1))
             assert v["n"] == 0 and v["kind"].startswith("старый фильтр")
+            # продажа со средней ценой 21 SOL (старый фильтр её пропускал), цена после неё 19 — это НЕ новый фильтр
+            await con.execute("""INSERT INTO trades(signature, mint, trader, is_buy, sol_amount, token_amount, mc_sol, slot,
+                                   ts, pool, source) VALUES ('pd:1:1:9', 'M', 'W', false, 0.021, 1e6, 19, 1, $1, 'pump',
+                                   'pumpdata')""", day0 + timedelta(minutes=1))
+            v = await M.load_version(con, day0, day0 + timedelta(days=1))
+            assert v["n"] == 0 and v["kind"].startswith("старый фильтр")
             await con.execute("""INSERT INTO trades(signature, mint, trader, is_buy, sol_amount, token_amount, mc_sol, slot,
                                    ts, pool, source) VALUES ('pd:1:1:1', 'M', 'W', false, 0.01, 1e6, 10, 1, $1, 'pump',
                                    'pumpdata')""", day0 + timedelta(minutes=3))

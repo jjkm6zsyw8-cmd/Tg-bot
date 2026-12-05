@@ -648,13 +648,15 @@ async def load_stream(con: Any, day0: datetime, day1: datetime) -> StreamCapture
 
 
 async def load_version(con: Any, day0: datetime, day1: datetime) -> dict[str, Any]:
-    """03.12 (владелец: «три версии данных — не смешивать»): сколько за сутки сделок кривой дешевле 20 SOL от pumpdata.
-    До флага pumpdata_low_price (коммит 380e7d9) приёмник их выбрасывал — ноль значит старый фильтр."""
+    """03.12 (владелец: «три версии данных — не смешивать»): сколько за сутки сделок кривой от pumpdata со СРЕДНЕЙ ценой
+    сделки дешевле 20 SOL. До флага pumpdata_low_price (коммит 380e7d9) приёмник их выбрасывал — ноль значит старый
+    фильтр. 05.12: считать надо по средней цене (как фильтр), не по цене после сделки — у продажи она ниже средней."""
     row = await con.fetchrow(
         """SELECT count(*) AS n, min(ts) AS first, count(DISTINCT date_trunc('hour', ts)) AS hours FROM trades
-           WHERE source = 'pumpdata' AND pool = 'pump' AND mc_sol < 20 AND ts >= $1 AND ts < $2""", day0, day1)
-    m = await con.fetchval("""SELECT count(*) FROM market_trades WHERE pool = 'pump' AND mc_sol < 20
-                               AND ts >= $1 AND ts < $2""", day0, day1)
+           WHERE source = 'pumpdata' AND pool = 'pump' AND token_amount > 0
+             AND sol_amount / token_amount * 1e9 < 19.9 AND ts >= $1 AND ts < $2""", day0, day1)
+    m = await con.fetchval("""SELECT count(*) FROM market_trades WHERE pool = 'pump' AND token_amount > 0
+                               AND sol_amount / token_amount * 1e9 < 19.9 AND ts >= $1 AND ts < $2""", day0, day1)
     n, first = int(row["n"] or 0), row["first"]
     if n == 0 and not m:
         kind = "старый фильтр (сделок дешевле 20 SOL нет) — v2, не для гипотез"
