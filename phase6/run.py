@@ -68,7 +68,8 @@ def main() -> None:
         m = split == name
         if m.any():
             sel = [c for c, k in zip(coins, m) if k]
-            lines.append(f"  {name}: монет {int(m.sum())}, история полная у {sum(c.complete for c in sel)}, "
+            lines.append(f"  {name}: монет {int(m.sum())}, исключено (сделки раньше создания) {sum(c.pre > 0 for c in sel)}, "
+                         f"история полная у {sum(c.complete for c in sel)}, "
                          f"сделок {sum(len(c.ds) for c in sel)}, убрано всплесков {sum(c.spikes for c in sel)}, "
                          f"монет с PumpSwap в пути {sum(bool(c.amm.any()) for c in sel)}")
     # «умные» кошельки — по дням строго раньше дня монеты

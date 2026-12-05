@@ -99,6 +99,7 @@ class Coin:
     reserve: np.ndarray = field(default=None)   # SOL в кривой после сделки (покупки − продажи с создания)
     spikes: int = 0
     limit: int = 0                 # последний блок, до которого выгружен путь
+    pre: int = 0                   # сделок раньше блока создания — время создания неверно, монета не берётся
 
     def __post_init__(self) -> None:
         flow = np.where(self.amm, 0.0, np.where(self.buy, self.sol, -self.sol))
@@ -165,7 +166,7 @@ def load(folders: list[str], wallet_ids: dict[str, int] | None = None) -> tuple[
             ts = float(r.created_ts)
             coins.append(Coin(len(coins), r.mint, day, ts, int((ts // 3600) % 24), dev, complete,
                               int(r.twitter) + int(r.telegram) + int(r.website), arr["ds"], arr["mc"], arr["b"],
-                              arr["sol"], arr["w"], arr["p"], spikes=spikes))
+                              arr["sol"], arr["w"], arr["p"], spikes=spikes, pre=int((arr["ds"] < 0).sum())))
     return coins, wallet_ids
 
 
@@ -239,6 +240,8 @@ def simulate(coins: list[Coin], entry: Callable[[Coin], int | None], ex: Exit, d
     d = dslots(delay_s)
     rows = []
     for c in coins:
+        if c.pre:
+            continue                                     # сделки раньше блока создания — время создания неверно
         dec = entry(c)
         if dec is None:
             continue
